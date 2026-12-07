@@ -1,0 +1,440 @@
+name: OpenIDEA
+
+# Builds OpenIDEA from upstream source (l0ng-ai/openidea) whenever upstream publishes a stable
+# release, and publishes everything the app downloads as one release of this repo:
+#   - the macOS (Apple Silicon) app, for the cask
+#   - the official plugins, compiled from source and signed with our key, plus their index
+#   - openidea-server for remote development, built from source and signed with our key
+# All of it gets GitHub build provenance. Then Casks/openidea.rb is updated.
+#
+# We can't receive upstream's webhooks, so a daily schedule polls for new releases.
+
+on:
+  schedule:
+    - cron: "30 15 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream tag to build (default: latest stable release)"
+        required: false
+      force:
+        description: "Rebuild even if this version was already built"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: openidea
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: l0ng-ai/openidea
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  check:
+    name: Check upstream
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+      sha: ${{ steps.check.outputs.sha }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      INPUT_TAG: ${{ inputs.tag }}
+      FORCE: ${{ inputs.force }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: check
+        run: |
+          set -euo pipefail
+          for k in plugin_key server_pubkey; do
+            [ -n "$(jq -r ".openidea.$k // \"\"" versions.json)" ] || { echo "::error::versions.json has no .openidea.$k: run scripts/openidea/setup-keys.sh"; exit 1; }
+          done
+
+          tag="${INPUT_TAG:-$(gh release view -R "$UPSTREAM" --json tagName --jq .tagName)}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::$tag is not a stable release tag"; exit 1; }
+          # The commit the tag points at (peeling annotated tags).
+          sha="$(git ls-remote "https://github.com/$UPSTREAM.git" "refs/tags/$tag^{}" | cut -f1)"
+          [ -n "$sha" ] || sha="$(git ls-remote "https://github.com/$UPSTREAM.git" "refs/tags/$tag" | cut -f1)"
+          [ -n "$sha" ] || { echo "::error::tag $tag not found upstream"; exit 1; }
+
+          # A tag we built before must still point where it did: a moved tag is a red flag.
+          known="$(jq -r --arg t "$tag" '.openidea.commits[$t] // ""' versions.json)"
+          if [ -n "$known" ] && [ "$known" != "$sha" ]; then
+            echo "::error::upstream tag $tag moved: we built $known, it now points at $sha"
+            exit 1
+          fi
+
+          build=true
+          if [ -n "$known" ] && [ "$FORCE" != true ]; then
+            echo "::notice::$tag ($sha) already built"
+            build=false
+          fi
+          {
+            echo "build=$build"
+            echo "tag=$tag"
+            echo "version=${tag#v}"
+            echo "sha=$sha"
+          } >> "$GITHUB_OUTPUT"
+
+  # The official plugins (upstream plugins/official), compiled from source. Upstream commits
+  # pre-built .wasm files; they are deleted here so nothing ships that we didn't build.
+  # Community plugins are not offered.
+  plugins:
+    name: Official plugins
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      SHA: ${{ needs.check.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: tap }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { repository: "${{ env.UPSTREAM }}", ref: "${{ env.SHA }}", path: upstream, persist-credentials: false }
+      - run: '[ "$(git -C upstream rev-parse HEAD)" = "$SHA" ]'
+      - id: toolchain
+        run: tap/scripts/openidea/toolchain.sh upstream >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with: { toolchain: "${{ steps.toolchain.outputs.rust }}", targets: wasm32-wasip2 }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with: { workspaces: upstream, key: plugins, cache-on-failure: true }
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with: { version: "${{ steps.toolchain.outputs.pnpm }}" }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: "${{ steps.toolchain.outputs.node }}" }
+      - name: Patch
+        run: tap/scripts/openidea/patch.sh upstream "$GITHUB_REPOSITORY" "$VERSION" "$(jq -r .openidea.server_pubkey tap/versions.json)"
+      - name: Build from source
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          rm -f plugins/official/*/dist/plugin.wasm plugins/official/*/dist/plugin.wasm.sources
+          for dir in plugins/official/*/; do
+            if [ -f "$dir/Cargo.toml" ] || [ -f "$dir/web-src/package.json" ]; then
+              plugins/build.sh "official/$(basename "$dir")"
+            fi
+          done
+          # Every plugin that declares a component must now have one we built.
+          for dir in plugins/official/*/; do
+            if grep -q '^wasm *=' "$dir/plugin.toml" && [ ! -f "$dir/dist/plugin.wasm" ]; then
+              echo "::error::$dir has no freshly built component"; exit 1
+            fi
+          done
+          cargo build --release --locked -p ide-host --bin openidea-plugin
+      - name: Pack, sign and index
+        env:
+          SIGNING_KEY: ${{ secrets.OPENIDEA_PLUGIN_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          tool="$PWD/upstream/target/release/openidea-plugin"
+          key="$RUNNER_TEMP/openidea.key"
+          out="$PWD/plugins-dist"
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/openidea-v$VERSION"
+          mkdir -p "$out"
+          (umask 077 && printf '%s' "$SIGNING_KEY" > "$key")
+          trap 'rm -f "$key"' EXIT
+
+          # The secret must be the key whose public half is pinned (and built into the app).
+          seed="$(base64 -d < "$key" | od -An -tx1 | tr -d ' \n')"
+          pub="$(printf '302e020100300506032b657004220420%s' "$seed" | xxd -r -p |
+            openssl pkey -inform DER -pubout -outform DER | tail -c 32 | base64)"
+          [ "$pub" = "$(jq -r .openidea.plugin_key tap/versions.json)" ] ||
+            { echo "::error::OPENIDEA_PLUGIN_SIGNING_KEY does not match versions.json .openidea.plugin_key"; exit 1; }
+
+          for dir in upstream/plugins/official/*/; do
+            id="$(sed -n 's/^id *= *"\(.*\)".*/\1/p' "$dir/plugin.toml" | head -1)"
+            version="$(sed -n 's/^version *= *"\(.*\)".*/\1/p' "$dir/plugin.toml" | head -1)"
+            "$tool" pack "$dir" --key "$key" --publisher openidea --out "$out/$id-$version.oiplugin"
+          done
+          "$tool" index "$out" --publisher openidea --name OpenIDEA --key "$key" \
+            --download-base "$base" --out "$out/plugins-index.json"
+
+          # Only our publisher, only our key, only our release.
+          jq -e --arg k "$pub" '[.publishers[].id] == ["openidea"] and [.publishers[0].keys[].key] == [$k]' \
+            "$out/plugins-index.json" >/dev/null || { echo "::error::index lists other publishers or keys"; exit 1; }
+          if jq -r '.plugins[].download' "$out/plugins-index.json" | grep -v "^$base/"; then
+            echo "::error::index names another host"; exit 1
+          fi
+          ls -la "$out"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: plugins, path: plugins-dist/, if-no-files-found: error }
+
+  # openidea-server, which the app installs on remote hosts for remote development.
+  servers:
+    name: Server (${{ matrix.os }}-${{ matrix.arch }})
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-22.04, target: x86_64-unknown-linux-musl, os: linux, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, os: linux, arch: aarch64 }
+          - { runner: macos-latest, target: aarch64-apple-darwin, os: macos, arch: aarch64 }
+          - { runner: macos-latest, target: x86_64-apple-darwin, os: macos, arch: x86_64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      SHA: ${{ needs.check.outputs.sha }}
+      TARGET: ${{ matrix.target }}
+      ASSET: openidea-server-${{ matrix.os }}-${{ matrix.arch }}.gz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: tap }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { repository: "${{ env.UPSTREAM }}", ref: "${{ env.SHA }}", path: upstream, persist-credentials: false }
+      - run: '[ "$(git -C upstream rev-parse HEAD)" = "$SHA" ]'
+      - id: toolchain
+        run: tap/scripts/openidea/toolchain.sh upstream >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with: { toolchain: "${{ steps.toolchain.outputs.rust }}", targets: "${{ matrix.target }}" }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with: { workspaces: upstream, key: "server-${{ matrix.target }}", cache-on-failure: true }
+      - name: musl toolchain
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Patch
+        run: tap/scripts/openidea/patch.sh upstream "$GITHUB_REPOSITORY" "$VERSION" "$(jq -r .openidea.server_pubkey tap/versions.json)"
+      - name: Build
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          # musl-tools only ships `musl-gcc`; cc-rs would look for `<arch>-linux-musl-gcc`.
+          if [ "$RUNNER_OS" = Linux ]; then export CC_${TARGET//-/_}=musl-gcc; fi
+          cargo build --release --locked -p ide-host --bin openidea-server --target "$TARGET"
+          mkdir -p ../server-dist
+          gzip -9 -n -c "target/$TARGET/release/openidea-server" > "../server-dist/$ASSET"
+          (cd ../server-dist && shasum -a 256 "$ASSET" > "$ASSET.sha256")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: "server-${{ matrix.os }}-${{ matrix.arch }}", path: server-dist/, if-no-files-found: error }
+
+  # Signs the servers with our key (the app checks them against it). Only this job sees the key.
+  sign-servers:
+    name: Sign servers
+    needs: servers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { pattern: "server-*", path: server-dist, merge-multiple: true }
+      - name: Sign
+        env:
+          SIGNING_KEY: ${{ secrets.OPENIDEA_SERVER_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y minisign
+          key="$RUNNER_TEMP/server.key"
+          (umask 077 && printf '%s\n' "$SIGNING_KEY" > "$key")
+          trap 'rm -f "$key"' EXIT
+          jq -r .openidea.server_pubkey versions.json | base64 -d > "$RUNNER_TEMP/server.pub"
+          [ "$(ls server-dist/*.gz | wc -l)" = 4 ] || { echo "::error::expected 4 servers"; exit 1; }
+          for f in server-dist/*.gz; do
+            minisign -S -s "$key" -m "$f" -x "$f.minisig" -t "$(basename "$f")"
+            # Verify against the pinned public key, the one built into the app.
+            minisign -V -p "$RUNNER_TEMP/server.pub" -m "$f" -x "$f.minisig"
+            # The app reads Tauri-style signatures: base64 of minisign's signature file.
+            base64 -w0 < "$f.minisig" > "$f.sig"
+            rm "$f.minisig"
+          done
+          ls -la server-dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: servers, path: server-dist/, if-no-files-found: error }
+
+  app:
+    name: App (macOS arm64)
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: macos-latest # Apple Silicon
+    timeout-minutes: 240
+    outputs:
+      sha256: ${{ steps.package.outputs.sha256 }}
+      notarized: ${{ steps.signing.outputs.apple }}
+      rust: ${{ steps.toolchain.outputs.rust }}
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      SHA: ${{ needs.check.outputs.sha }}
+      TARGET: aarch64-apple-darwin
+      APP: upstream/target/aarch64-apple-darwin/release/bundle/macos/OpenIDEA.app
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: tap }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { repository: "${{ env.UPSTREAM }}", ref: "${{ env.SHA }}", path: upstream, persist-credentials: false }
+      - name: Verify upstream commit
+        working-directory: upstream
+        run: |
+          [ "$(git rev-parse HEAD)" = "$SHA" ] || { echo "::error::checked out $(git rev-parse HEAD), expected $SHA"; exit 1; }
+          [ "$(jq -r .version src-tauri/tauri.conf.json)" = "$VERSION" ] || { echo "::error::tauri.conf.json version is not $VERSION"; exit 1; }
+      - id: toolchain
+        run: tap/scripts/openidea/toolchain.sh upstream >> "$GITHUB_OUTPUT"
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with: { version: "${{ steps.toolchain.outputs.pnpm }}" }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: "${{ steps.toolchain.outputs.node }}", cache: pnpm, cache-dependency-path: upstream/pnpm-lock.yaml }
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with: { toolchain: "${{ steps.toolchain.outputs.rust }}", targets: "${{ env.TARGET }}" }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with: { workspaces: upstream, key: "${{ env.TARGET }}", cache-on-failure: true }
+      - name: Patch
+        run: tap/scripts/openidea/patch.sh upstream "$GITHUB_REPOSITORY" "$VERSION" "$(jq -r .openidea.server_pubkey tap/versions.json)"
+      - name: Install dependencies
+        working-directory: upstream
+        run: pnpm install --frozen-lockfile
+
+      # Developer ID signing and notarization once the Apple secrets exist, ad-hoc until then.
+      # The secrets go only into the build step.
+      - name: Signing configured
+        id: signing
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+        run: echo "apple=$([ -n "$APPLE_CERTIFICATE" ] && [ -n "$APPLE_ID" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - name: Build (Developer ID)
+        if: steps.signing.outputs.apple == 'true'
+        working-directory: upstream
+        env:
+          OPENIDEA_BUILD: core0-${{ env.SHA }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          # Our plugin key, built in: openidea.* plugins must carry its signature.
+          export OPENIDEA_OFFICIAL_PLUGIN_KEYS="$(jq -r .openidea.plugin_key ../tap/versions.json)"
+          pnpm tauri build --target "$TARGET" --bundles app
+      - name: Build (ad-hoc)
+        if: steps.signing.outputs.apple != 'true'
+        working-directory: upstream
+        env:
+          OPENIDEA_BUILD: core0-${{ env.SHA }}
+          APPLE_SIGNING_IDENTITY: "-"
+        run: |
+          # Our plugin key, built in: openidea.* plugins must carry its signature.
+          export OPENIDEA_OFFICIAL_PLUGIN_KEYS="$(jq -r .openidea.plugin_key ../tap/versions.json)"
+          pnpm tauri build --target "$TARGET" --bundles app
+
+      - name: Verify app
+        env:
+          NOTARIZED: ${{ steps.signing.outputs.apple }}
+        run: |
+          set -euo pipefail
+          bin="$APP/Contents/MacOS/openidea"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          [ "$NOTARIZED" != true ] || { xcrun stapler validate "$APP"; spctl -a -vv -t exec "$APP"; }
+          lipo -archs "$bin" | grep -qx arm64
+          # The patches and our keys are in the binary.
+          ours="https://github.com/$GITHUB_REPOSITORY/releases/download"
+          grep -qaF "$ours/openidea-v$VERSION/plugins-index.json" "$bin" || { echo "::error::plugin index patch missing"; exit 1; }
+          grep -qaF "$(jq -r .openidea.plugin_key tap/versions.json)" "$bin" || { echo "::error::plugin key not built in"; exit 1; }
+          grep -qaF "$(jq -r .openidea.server_pubkey tap/versions.json)" "$bin" || { echo "::error::server key not built in"; exit 1; }
+          for url in "https://cnb.cool/l0ng-ai/openidea/-/releases/download" \
+                     "https://github.com/l0ng-ai/openidea/releases/latest/download/plugins-index.json" \
+                     '"endpoints":["https://github.com/l0ng-ai'; do
+            if grep -qaF "$url" "$bin"; then echo "::error::still in binary: $url"; exit 1; fi
+          done
+      - name: Package
+        id: package
+        run: |
+          set -euo pipefail
+          mkdir app-dist
+          asset="OpenIDEA_${VERSION}_aarch64.app.zip"
+          # ditto keeps the code signature and extended attributes intact.
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "app-dist/$asset"
+          echo "sha256=$(shasum -a 256 "app-dist/$asset" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: app, path: app-dist/, if-no-files-found: error }
+
+  publish:
+    name: Release and update cask
+    needs: [check, plugins, sign-servers, app]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.check.outputs.tag }}
+      VERSION: ${{ needs.check.outputs.version }}
+      SHA: ${{ needs.check.outputs.sha }}
+      SHA256: ${{ needs.app.outputs.sha256 }}
+      NOTARIZED: ${{ needs.app.outputs.notarized }}
+      RUST: ${{ needs.app.outputs.rust }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: app, path: dist }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: plugins, path: dist }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: servers, path: dist }
+      - name: Checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          [ "$(shasum -a 256 OpenIDEA_*.zip | cut -d' ' -f1)" = "$SHA256" ] || { echo "::error::app changed in transit"; exit 1; }
+          shasum -a 256 *.zip *.oiplugin *.gz plugins-index.json > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.zip
+            dist/*.oiplugin
+            dist/*.gz
+            dist/plugins-index.json
+      - name: Release
+        run: |
+          set -euo pipefail
+          ours="openidea-v$VERSION"
+          signing=$([ "$NOTARIZED" = true ] && echo "Developer ID signed and notarized" || echo "ad-hoc signed (not notarized)")
+          {
+            echo "OpenIDEA $VERSION built by this repository's CI from upstream source."
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Upstream tag | [\`$TAG\`](https://github.com/$UPSTREAM/releases/tag/$TAG) |"
+            echo "| Upstream commit | [\`$SHA\`](https://github.com/$UPSTREAM/commit/$SHA) |"
+            echo "| Rust | $RUST |"
+            echo "| macOS app | Apple Silicon, $signing |"
+            echo "| Build run | $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID |"
+            echo
+            echo "Everything here was compiled from that commit with [scripts/openidea/patch.sh](https://github.com/$GITHUB_REPOSITORY/blob/main/scripts/openidea/patch.sh) applied:"
+            echo "- in-app updater disabled; update with \`brew upgrade\`"
+            echo "- plugin marketplace: the official plugins below, compiled from source and signed with our key (no community plugins)"
+            echo "- remote development: the \`openidea-server\` builds below, signed with our key"
+            echo
+            echo "Verify:"
+            echo '```'
+            echo "gh attestation verify OpenIDEA_${VERSION}_aarch64.app.zip --repo $GITHUB_REPOSITORY"
+            echo "shasum -a 256 -c SHA256SUMS"
+            echo '```'
+          } > notes.md
+          if gh release view "$ours" >/dev/null 2>&1; then
+            gh release upload "$ours" dist/* --clobber
+            gh release edit "$ours" --notes-file notes.md
+          else
+            gh release create "$ours" dist/* --title "OpenIDEA $VERSION" --notes-file notes.md --latest=false
+          fi
+      - name: Update cask and versions
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase origin main
+          scripts/openidea/render-cask.sh "$VERSION" "$SHA256" "$NOTARIZED" > Casks/openidea.rb
+          jq --arg v "$VERSION" --arg t "$TAG" --arg s "$SHA" \
+            '.openidea.version = $v | .openidea.commits[$t] = $s' versions.json > v.tmp && mv v.tmp versions.json
+          git add Casks/openidea.rb versions.json
+          git commit -m "chore(openidea): release $VERSION from upstream ${SHA:0:12} [skip actions]"
+          git push origin HEAD:main
