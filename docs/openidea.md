@@ -20,6 +20,7 @@ the run fails. Then, from that exact commit, with upstream's toolchain versions 
 | `OpenIDEA_<v>_aarch64.app.zip` | the app, for the cask |
 | `openidea.*.oiplugin` + `plugins-index.json` | the official plugins (upstream `plugins/official`), compiled from source and signed with our plugin key. Upstream commits pre-built `.wasm` files; we delete them and rebuild. |
 | `openidea-server-<os>-<arch>.gz` + `.sig` | the server the app installs on remote hosts for remote development (SSH, containers, WSL), signed with our server key |
+| *(embedded, not separate assets)* | the 7 Java helper jars upstream commits pre-built under `java/` and compiles into the app and server: 6 rebuilt with upstream's own `build.py` against JDT LS and Maven from Eclipse and Apache (checksums verified), plus the patched Lombok agent rebuilt from projectlombok/lombok v1.18.48 and pinned PR commits. Each release says whether our jars match upstream's byte for byte. |
 
 Everything gets build provenance and goes into `SHA256SUMS`, as release `openidea-v<version>`.
 
