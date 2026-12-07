@@ -340,7 +340,8 @@ jobs:
           grep -qaF "$(jq -r .openidea.server_pubkey tap/versions.json)" "$bin" || { echo "::error::server key not built in"; exit 1; }
           for url in "https://cnb.cool/l0ng-ai/openidea/-/releases/download" \
                      "https://github.com/l0ng-ai/openidea/releases/latest/download/plugins-index.json" \
-                     '"endpoints":["https://github.com/l0ng-ai'; do
+                     '"endpoints":["https://github.com/l0ng-ai' \
+                     "l0ng-ai/java-analyzer"; do
             if grep -qaF "$url" "$bin"; then echo "::error::still in binary: $url"; exit 1; fi
           done
       - name: Package
@@ -413,6 +414,7 @@ jobs:
             echo "- in-app updater disabled; update with \`brew upgrade\`"
             echo "- plugin marketplace: the official plugins below, compiled from source and signed with our key (no community plugins)"
             echo "- remote development: the \`openidea-server\` builds below, signed with our key"
+            echo "- java-analyzer (l0ng-ai, unlicensed) removed: Java uses Eclipse JDT LS"
             echo
             echo "Verify:"
             echo '```'

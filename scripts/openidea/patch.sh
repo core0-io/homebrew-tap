@@ -9,6 +9,7 @@
 #   updates          -> none (Homebrew updates it)
 #   plugin index     -> our release of this version (official plugins we build and sign)
 #   openidea-server  -> our release of this version (servers we build and sign)
+#   java-analyzer    -> removed; Java uses Eclipse JDT LS
 set -euo pipefail
 
 src="${1:?upstream checkout}"
@@ -27,9 +28,11 @@ fail() { echo "patch.sh: $*: upstream changed, update patch.sh" >&2; exit 1; }
 # Replaces exactly one occurrence of a fixed string in a file, or fails.
 replace() {
   local file="$1" old="$2" new="$3"
-  [ "$(grep -cF -- "$old" "$file")" = 1 ] || fail "expected one '$old' in $file"
+  local count
+  count="$(OLD="$old" perl -0ne 'print scalar(() = /\Q$ENV{OLD}\E/g)' "$file")"
+  [ "$count" = 1 ] || fail "expected one '$old' in $file, found $count"
   OLD="$old" NEW="$new" perl -0pi -e 's/\Q$ENV{OLD}\E/$ENV{NEW}/' "$file"
-  grep -qF -- "$new" "$file" || fail "replacement did not apply in $file"
+  NEW="$new" perl -0ne 'exit(/\Q$ENV{NEW}\E/ ? 0 : 1)' "$file" || fail "replacement did not apply in $file"
 }
 
 # 1. No in-app updates. Empty `plugins.updater.endpoints` is upstream's "build without updates":
@@ -67,4 +70,18 @@ replace "$server" \
 # No other download path in server.rs may still name a v<version> tag.
 ! grep -nF '/v{version}/' "$server" || fail "server.rs has another /v{version}/ URL"
 
-echo "patched: updater off; plugins and remote servers from ${releases}/openidea-v${version}"
+# 4. No java-analyzer (l0ng-ai/java-analyzer: a binary from upstream's org, no license). Java uses
+#    Eclipse JDT LS (EPL-2.0, from download.eclipse.org) as its main server, and debugging falls
+#    back to Microsoft java-debug (EPL), as upstream does whenever java-analyzer isn't installed.
+java="$src/languages/java.toml"
+tools="$src/crates/ide-tools/src/registry.rs"
+# Its [[language-servers]] entry and that entry's initialization-options, up to jdtls's entry.
+perl -0pi -e 's/# java-analyzer: a native Java server.*?\n(?=\[\[language-servers\]\]\nname = "jdtls")//s' "$java"
+! grep -q 'java-analyzer' "$java" || fail "java-analyzer still in $java"
+# jdtls was its fallback; now it's the server.
+replace "$java" $'name = "jdtls"\nfallback = true\n' $'name = "jdtls"\n'
+# The tool registry's download entry, so the IDE never offers to install it.
+perl -0pi -e 's/\n    ToolSpec \{\n        name: "java-analyzer",.*?\n    \},(?=\n)//s' "$tools"
+! grep -q 'l0ng-ai/java-analyzer' "$tools" || fail "java-analyzer still in $tools"
+
+echo "patched: updater off; plugins and remote servers from ${releases}/openidea-v${version}; java-analyzer removed (JDT LS)"

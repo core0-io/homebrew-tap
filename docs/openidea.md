@@ -32,6 +32,7 @@ After the patch, the app downloads nothing from l0ng-ai or cnb.cool by itself:
 | Updates | self-updates from GitHub or the cnb.cool mirror | disabled; `brew upgrade` |
 | Plugin marketplace | upstream index: 18 official plus ~350 community plugins from ~130 publishers | this version's official plugins only, signed with our key, which is built into the app |
 | Remote-dev server | upstream binary from GitHub or cnb.cool | our build, checked against our key, which is built into the app |
+| Java language server | java-analyzer, downloaded from `l0ng-ai/java-analyzer` (no license), with Eclipse JDT LS as fallback | Eclipse JDT LS (open source, EPL-2.0, from download.eclipse.org); debugging via Microsoft java-debug (EPL) |
 
 The public keys are in [`versions.json`](../versions.json) under `.openidea`. The private halves are
 the repo secrets `OPENIDEA_PLUGIN_SIGNING_KEY` and `OPENIDEA_SERVER_SIGNING_KEY`, created once with
@@ -40,8 +41,7 @@ the repo secrets `OPENIDEA_PLUGIN_SIGNING_KEY` and `OPENIDEA_SERVER_SIGNING_KEY`
 ## Not covered
 
 - **Language servers and tools** that the IDE offers to install come from each project's own official
-  releases (clangd, clojure-lsp, …), as in any editor. The exception is **java-analyzer**, the Java
-  language server and debugger, which is downloaded from `l0ng-ai/java-analyzer` (no license).
+  releases (clangd, jdtls, clojure-lsp, …), as in any editor.
 - **The source itself.** Building from source proves the binary matches the upstream commit. It doesn't
   vet what that commit does, or the npm and crates dependencies its lockfiles pin.
 
