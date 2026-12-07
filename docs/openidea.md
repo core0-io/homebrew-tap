@@ -19,7 +19,7 @@ the run fails. Then, from that exact commit, with upstream's toolchain versions 
 |---|---|
 | `OpenIDEA_<v>_aarch64.app.zip` | the app, for the cask |
 | `openidea.*.oiplugin` + `plugins-index.json` | the official plugins (upstream `plugins/official`), compiled from source and signed with our plugin key. Upstream commits pre-built `.wasm` files; we delete them and rebuild. |
-| `openidea-server-<os>-<arch>.gz` + `.sig` | the server the app installs on remote hosts for remote development (SSH, containers, WSL), signed with our server key |
+| `openidea-server-<os>-<arch>.gz` + `.sig` | **opt-in** (`-f build_servers=true`, or repo variable `OPENIDEA_BUILD_SERVERS=true`): the server the app installs on remote hosts for remote development (SSH, dev containers), signed with our server key. Without it, remote development reports "no verified openidea-server"; the app never downloads upstream's. |
 | *(embedded, not separate assets)* | the 7 Java helper jars upstream commits pre-built under `java/` and compiles into the app and server: 6 rebuilt with upstream's own `build.py` against JDT LS and Maven from Eclipse and Apache (checksums verified), plus the patched Lombok agent rebuilt from projectlombok/lombok v1.18.48 and pinned PR commits. Each release says whether our jars match upstream's byte for byte. |
 
 Everything gets build provenance and goes into `SHA256SUMS`, as release `openidea-v<version>`.
@@ -32,7 +32,7 @@ After the patch, the app downloads nothing from l0ng-ai or cnb.cool by itself:
 |---|---|---|
 | Updates | self-updates from GitHub or the cnb.cool mirror | disabled; `brew upgrade` |
 | Plugin marketplace | upstream index: 18 official plus ~350 community plugins from ~130 publishers | this version's official plugins only, signed with our key, which is built into the app |
-| Remote-dev server | upstream binary from GitHub or cnb.cool | our build, checked against our key, which is built into the app |
+| Remote-dev server | upstream binary from GitHub or cnb.cool | our build when enabled, checked against our key, which is built into the app; otherwise none |
 | Java language server | java-analyzer, downloaded from `l0ng-ai/java-analyzer` (no license), with Eclipse JDT LS as fallback | Eclipse JDT LS (open source, EPL-2.0, from download.eclipse.org); debugging via Microsoft java-debug (EPL) |
 
 The public keys are in [`versions.json`](../versions.json) under `.openidea`. The private halves are
@@ -52,6 +52,7 @@ the repo secrets `OPENIDEA_PLUGIN_SIGNING_KEY` and `OPENIDEA_SERVER_SIGNING_KEY`
 gh workflow run openidea.yml -R core0-io/homebrew-tap                    # latest upstream release
 gh workflow run openidea.yml -R core0-io/homebrew-tap -f tag=v0.1.57     # a specific tag
 gh workflow run openidea.yml -R core0-io/homebrew-tap -f force=true      # rebuild the current one
+gh workflow run openidea.yml -R core0-io/homebrew-tap -f build_servers=true   # include openidea-server
 ```
 
 If upstream changes the code `patch.sh` edits, the run fails on purpose. Review the upstream change,

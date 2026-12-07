@@ -21,6 +21,10 @@ on:
         description: "Rebuild even if this version was already built"
         type: boolean
         default: false
+      build_servers:
+        description: "Also build openidea-server (remote development), as with the OPENIDEA_BUILD_SERVERS variable"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -43,10 +47,14 @@ jobs:
       tag: ${{ steps.check.outputs.tag }}
       version: ${{ steps.check.outputs.version }}
       sha: ${{ steps.check.outputs.sha }}
+      servers: ${{ steps.check.outputs.servers }}
     env:
       GH_TOKEN: ${{ github.token }}
       INPUT_TAG: ${{ inputs.tag }}
       FORCE: ${{ inputs.force }}
+      # Remote development is off unless asked for: the app then has no server to install
+      # (patch.sh still points its download at our releases, never upstream's).
+      BUILD_SERVERS: ${{ inputs.build_servers || vars.OPENIDEA_BUILD_SERVERS == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: check
@@ -80,6 +88,7 @@ jobs:
             echo "tag=$tag"
             echo "version=${tag#v}"
             echo "sha=$sha"
+            echo "servers=$([ "$BUILD_SERVERS" = true ] && echo true || echo false)"
           } >> "$GITHUB_OUTPUT"
 
   # The official plugins (upstream plugins/official), compiled from source. Upstream commits
@@ -195,11 +204,12 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: java-helpers, path: helpers/, if-no-files-found: error }
 
-  # openidea-server, which the app installs on remote hosts for remote development.
+  # openidea-server, which the app installs on remote hosts for remote development (SSH, dev
+  # containers). Only with build_servers / OPENIDEA_BUILD_SERVERS.
   servers:
     name: Server (${{ matrix.os }}-${{ matrix.arch }})
     needs: [check, java-helpers]
-    if: needs.check.outputs.build == 'true'
+    if: needs.check.outputs.build == 'true' && needs.check.outputs.servers == 'true'
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -416,6 +426,11 @@ jobs:
   publish:
     name: Release and update cask
     needs: [check, java-helpers, plugins, sign-servers, app]
+    # Servers are optional: sign-servers is skipped when they aren't built.
+    if: >-
+      always() && needs.check.outputs.build == 'true' &&
+      needs.java-helpers.result == 'success' && needs.plugins.result == 'success' && needs.app.result == 'success' &&
+      (needs.sign-servers.result == 'success' || (needs.sign-servers.result == 'skipped' && needs.check.outputs.servers != 'true'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -429,6 +444,7 @@ jobs:
       SHA256: ${{ needs.app.outputs.sha256 }}
       NOTARIZED: ${{ needs.app.outputs.notarized }}
       RUST: ${{ needs.app.outputs.rust }}
+      SERVERS: ${{ needs.check.outputs.servers }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -436,6 +452,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: plugins, path: dist }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.check.outputs.servers == 'true'
         with: { name: servers, path: dist }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: java-helpers, path: helpers }
@@ -444,15 +461,13 @@ jobs:
         run: |
           set -euo pipefail
           [ "$(shasum -a 256 OpenIDEA_*.zip | cut -d' ' -f1)" = "$SHA256" ] || { echo "::error::app changed in transit"; exit 1; }
+          shopt -s nullglob
           shasum -a 256 *.zip *.oiplugin *.gz plugins-index.json > SHA256SUMS
           cat SHA256SUMS
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: |
-            dist/*.zip
-            dist/*.oiplugin
-            dist/*.gz
-            dist/plugins-index.json
+          # Everything SHA256SUMS lists (servers only when built).
+          subject-checksums: dist/SHA256SUMS
       - name: Release
         run: |
           set -euo pipefail
@@ -472,7 +487,11 @@ jobs:
             echo "Everything here was compiled from that commit with [scripts/openidea/patch.sh](https://github.com/$GITHUB_REPOSITORY/blob/main/scripts/openidea/patch.sh) applied:"
             echo "- in-app updater disabled; update with \`brew upgrade\`"
             echo "- plugin marketplace: the official plugins below, compiled from source and signed with our key (no community plugins)"
-            echo "- remote development: the \`openidea-server\` builds below, signed with our key"
+            if [ "$SERVERS" = true ]; then
+              echo "- remote development: the \`openidea-server\` builds below, signed with our key"
+            else
+              echo "- remote development: not built for this release (no \`openidea-server\`); the app never downloads upstream's"
+            fi
             echo "- java-analyzer (l0ng-ai, unlicensed) removed: Java uses Eclipse JDT LS"
             echo "- the helper jars upstream commits pre-built (embedded in the app and server), rebuilt from source:"
             echo
