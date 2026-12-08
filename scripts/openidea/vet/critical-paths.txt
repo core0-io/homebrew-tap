@@ -1,0 +1,48 @@
+# Upstream files that enforce trust: any change to one needs review before we build.
+# fnmatch globs (* also spans /). Kept narrow on purpose: upstream changes ~2,500 files a release.
+
+# Signature checks: plugin packages, the plugin index, remote servers
+crates/ide-host/src/plugins/market.rs
+crates/ide-extension/src/package.rs
+crates/ide-extension/src/index.rs
+crates/ide-tools/src/server.rs
+# The plugin sandbox: capabilities, and the host functions a WASM plugin can call
+crates/ide-extension/src/capability.rs
+crates/ide-plugin/src/sandbox.rs
+crates/ide-plugin/src/wit_host.rs
+# Downloads of tools and language servers: where from, mirrors, extraction, self-updates
+crates/ide-tools/src/registry.rs
+crates/ide-tools/src/sources.rs
+crates/ide-tools/src/mirror.rs
+crates/ide-tools/src/archive.rs
+crates/ide-tools/src/jdk.rs
+crates/ide-tools/src/portable_update.rs
+crates/ide-core/src/updates.rs
+crates/ide-agent/src/cli_update.rs
+crates/ide-build/src/application_update.rs
+src-tauri/src/updates.rs
+src-tauri/src/commands/window.rs
+# SSH: host key checks, credentials; git credentials and commit signing
+crates/ide-ssh/src/session.rs
+crates/ide-ssh/src/algorithms.rs
+crates/ide-ssh/src/secrets.rs
+crates/ide-ssh/src/askpass.rs
+crates/ide-ssh/src/git_creds.rs
+crates/ide-vcs/src/signing.rs
+# Can install a LaunchAgent (off by default)
+crates/ide-host/src/automations/boot.rs
+# The app shell: CSP, IPC permissions, entitlements, plugin registration (the MCP automation
+# bridge must stay debug-only in lib.rs), build script
+src-tauri/tauri*.conf.json
+src-tauri/capabilities/*
+src-tauri/Entitlements.plist
+src-tauri/Info.plist
+src-tauri/build.rs
+src-tauri/src/lib.rs
+# How things build and what they pull in
+.cargo/*
+mise.toml
+rust-toolchain*
+pnpm-workspace.yaml
+.npmrc
+vendor/*

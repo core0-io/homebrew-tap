@@ -8,6 +8,10 @@ name: OpenIDEA
 # All of it gets GitHub build provenance. Then Casks/openidea.rb is updated.
 #
 # We can't receive upstream's webhooks, so a daily schedule polls for new releases.
+#
+# Nothing is built until the source is vetted (the vet job): what changed since the last upstream
+# commit a person approved is scanned for malicious patterns, checked against OSV and reviewed by
+# Claude. Any finding holds the build for approval in the openidea-vet environment.
 
 on:
   schedule:
@@ -23,6 +27,10 @@ on:
         default: false
       build_servers:
         description: "Also build openidea-server (remote development), as with the OPENIDEA_BUILD_SERVERS variable"
+        type: boolean
+        default: false
+      vet_only:
+        description: "Only vet the tag (no build); once approved it becomes the baseline later releases are compared with"
         type: boolean
         default: false
 
@@ -44,6 +52,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       build: ${{ steps.check.outputs.build }}
+      vet: ${{ steps.check.outputs.vet }}
+      base: ${{ steps.check.outputs.base }}
       tag: ${{ steps.check.outputs.tag }}
       version: ${{ steps.check.outputs.version }}
       sha: ${{ steps.check.outputs.sha }}
@@ -52,6 +62,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       INPUT_TAG: ${{ inputs.tag }}
       FORCE: ${{ inputs.force }}
+      VET_ONLY: ${{ inputs.vet_only }}
       # Remote development is off unless asked for: the app then has no server to install
       # (patch.sh still points its download at our releases, never upstream's).
       BUILD_SERVERS: ${{ inputs.build_servers || vars.OPENIDEA_BUILD_SERVERS == 'true' }}
@@ -92,21 +103,162 @@ jobs:
             echo "::notice::$tag ($sha) already built"
             build=false
           fi
+          vet=$build
+          if [ "$VET_ONLY" = true ]; then vet=true; build=false; fi
           {
             echo "build=$build"
+            echo "vet=$vet"
+            # The last upstream commit a person approved; empty until the first vet_only run.
+            echo "base=$(jq -r '.openidea.vetted // ""' versions.json)"
             echo "tag=$tag"
             echo "version=${tag#v}"
             echo "sha=$sha"
             echo "servers=$([ "$BUILD_SERVERS" = true ] && echo true || echo false)"
           } >> "$GITHUB_OUTPUT"
 
+  # Vets upstream source before anything is built. Runs none of upstream's code: git reads it
+  # as data, and the scanners are ours (scripts/openidea/vet*.{py,sh}) or pinned (osv-scanner).
+  vet:
+    name: Vet upstream source
+    needs: check
+    if: needs.check.outputs.vet == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      needs_approval: ${{ steps.decide.outputs.needs_approval }}
+      summary: ${{ steps.decide.outputs.summary }}
+    env:
+      SHA: ${{ needs.check.outputs.sha }}
+      BASE: ${{ needs.check.outputs.base }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: "${{ github.event.repository.default_branch }}" }
+      - name: Fetch upstream
+        run: |
+          set -euo pipefail
+          git init -q "$RUNNER_TEMP/up"
+          # Only the commits compared, without history: what we review is the difference.
+          git -C "$RUNNER_TEMP/up" fetch -q --depth 1 "https://github.com/$UPSTREAM.git" "$SHA" ${BASE:+"$BASE"}
+          git -C "$RUNNER_TEMP/up" -c advice.detachedHead=false checkout -q "$SHA"
+          [ "$(git -C "$RUNNER_TEMP/up" rev-parse HEAD)" = "$SHA" ]
+      - name: Scan
+        run: |
+          set -euo pipefail
+          python3 -I scripts/openidea/vet.py --repo "$RUNNER_TEMP/up" --head "$SHA" ${BASE:+--base "$BASE"} \
+            --config scripts/openidea/vet --out vet
+      - name: Dependencies
+        id: deps
+        run: |
+          set -euo pipefail
+          # osv-scanner v2.7.1, pinned: the hash matches the release's SHA256SUMS and its SLSA provenance.
+          curl -fsSL -o "$RUNNER_TEMP/osv-scanner" https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64
+          echo "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8  $RUNNER_TEMP/osv-scanner" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/osv-scanner"
+          code=0
+          scripts/openidea/vet-deps.sh "$RUNNER_TEMP/osv-scanner" "$RUNNER_TEMP/up" vet || code=$?
+          case "$code" in 0 | 10 | 20) ;; *) exit "$code" ;; esac
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+      - name: AI review
+        id: ai
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "::warning::ANTHROPIC_API_KEY is not set: no AI review, the pattern scan and OSV decide alone"
+            printf '## AI review\n\nNot configured (no `ANTHROPIC_API_KEY` secret).\n' > vet/ai.md
+            echo "ran=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q anthropic==2.18.0
+          "$RUNNER_TEMP/venv/bin/python" -I scripts/openidea/vet_ai.py --repo "$RUNNER_TEMP/up" --findings vet/findings.json --out vet
+          echo "ran=true" >> "$GITHUB_OUTPUT"
+      - name: Decide
+        id: decide
+        env:
+          DEPS: ${{ steps.deps.outputs.code }}
+        run: |
+          set -euo pipefail
+          mode="$(jq -r .mode vet/findings.json)"
+          n="$(jq '.findings | length' vet/findings.json)"
+          ai="$( [ -f vet/ai.json ] && jq '.concerns | length' vet/ai.json || echo 0)"
+          malicious="$( [ -f vet/ai.json ] && jq '[.concerns[] | select(.severity == "malicious")] | length' vet/ai.json || echo 0)"
+          {
+            [ "$malicious" = 0 ] || echo "> 🛑 **The AI review reports $malicious concern(s) as malicious.** Read them before approving."
+            cat vet/ai.md
+            echo
+            cat vet/deps.md
+            echo
+            cat vet/report.md
+          } > vet/summary.md
+          # The job summary has a 1 MiB limit; the full report is in the vet-report artifact.
+          head -c 1000000 vet/summary.md >> "$GITHUB_STEP_SUMMARY"
+          summary="$mode review: $n scanner findings, $ai AI concerns, dependency check $( case "$DEPS" in 0) echo passed;; 10) echo "needs approval";; 20) echo "found a malicious package";; esac)"
+          echo "summary=$summary" >> "$GITHUB_OUTPUT"
+          echo "$summary"
+          if [ "$DEPS" = 20 ]; then
+            echo "::error::a dependency is a known-malicious package (OSV MAL-); see the summary"
+            exit 1
+          fi
+          # A baseline is always approved by a person; after that, any finding or concern holds the build.
+          if [ "$mode" = full ] || [ "$n" != 0 ] || [ "$ai" != 0 ] || [ "$DEPS" = 10 ]; then
+            echo "needs_approval=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::held for approval in the openidea-vet environment: $summary"
+          else
+            echo "needs_approval=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: vet-report, path: vet/, if-no-files-found: error }
+
+  # Holds everything after the vet until someone with access to the openidea-vet environment
+  # reads the vet summary and approves the run.
+  approve:
+    name: Approve vetted source
+    needs: [check, vet]
+    if: needs.vet.outputs.needs_approval == 'true'
+    runs-on: ubuntu-latest
+    environment: openidea-vet
+    steps:
+      - env:
+          SUMMARY: ${{ needs.vet.outputs.summary }}
+        run: echo "Approved - $SUMMARY"
+
+  # vet_only runs: once vetted (and approved, if needed), the tag is the new baseline.
+  baseline:
+    name: Record vetted baseline
+    needs: [check, vet, approve]
+    if: >-
+      !cancelled() && inputs.vet_only && needs.vet.result == 'success' &&
+      (needs.approve.result == 'success' || needs.approve.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      SHA: ${{ needs.check.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: "${{ github.event.repository.default_branch }}" }
+      - run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          jq --arg s "$SHA" '.openidea.vetted = $s' versions.json > v.tmp && mv v.tmp versions.json
+          git add versions.json
+          git commit -m "chore(openidea): vet upstream $TAG (${SHA:0:12}) as the baseline [skip actions]"
+          git push origin HEAD:${{ github.event.repository.default_branch }}
+
   # The official plugins (upstream plugins/official), compiled from source. Upstream commits
   # pre-built .wasm files; they are deleted here so nothing ships that we didn't build.
   # Community plugins are not offered.
   plugins:
     name: Official plugins
-    needs: check
-    if: needs.check.outputs.build == 'true'
+    needs: [check, vet, approve]
+    if: >-
+      !cancelled() && needs.check.outputs.build == 'true' && needs.vet.result == 'success' &&
+      (needs.approve.result == 'success' || needs.approve.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -122,8 +274,6 @@ jobs:
         run: tap/scripts/openidea/toolchain.sh upstream >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with: { toolchain: "${{ steps.toolchain.outputs.rust }}", targets: wasm32-wasip2 }
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with: { workspaces: upstream, key: plugins, cache-on-failure: true }
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with: { version: "${{ steps.toolchain.outputs.pnpm }}" }
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -190,8 +340,10 @@ jobs:
   # Lombok agent from projectlombok/lombok and pinned PR commits. Compared with upstream's jars.
   java-helpers:
     name: Java helper jars
-    needs: check
-    if: needs.check.outputs.build == 'true'
+    needs: [check, vet, approve]
+    if: >-
+      !cancelled() && needs.check.outputs.build == 'true' && needs.vet.result == 'success' &&
+      (needs.approve.result == 'success' || needs.approve.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -218,7 +370,9 @@ jobs:
   servers:
     name: Server (${{ matrix.os }}-${{ matrix.arch }})
     needs: [check, java-helpers]
-    if: needs.check.outputs.build == 'true' && needs.check.outputs.servers == 'true'
+    if: >-
+      !cancelled() && needs.check.outputs.build == 'true' && needs.check.outputs.servers == 'true' &&
+      needs.java-helpers.result == 'success'
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -244,8 +398,6 @@ jobs:
         run: tap/scripts/openidea/toolchain.sh upstream >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with: { toolchain: "${{ steps.toolchain.outputs.rust }}", targets: "${{ matrix.target }}" }
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with: { workspaces: upstream, key: "server-${{ matrix.target }}", cache-on-failure: true }
       - name: musl toolchain
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
@@ -272,6 +424,7 @@ jobs:
   sign-servers:
     name: Sign servers
     needs: servers
+    if: "!cancelled() && needs.servers.result == 'success'"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -311,7 +464,7 @@ jobs:
   app:
     name: App (macOS arm64)
     needs: [check, java-helpers]
-    if: needs.check.outputs.build == 'true'
+    if: "!cancelled() && needs.check.outputs.build == 'true' && needs.java-helpers.result == 'success'"
     runs-on: macos-latest # Apple Silicon
     timeout-minutes: 240
     outputs:
@@ -338,11 +491,9 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with: { version: "${{ steps.toolchain.outputs.pnpm }}" }
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with: { node-version: "${{ steps.toolchain.outputs.node }}", cache: pnpm, cache-dependency-path: upstream/pnpm-lock.yaml }
+        with: { node-version: "${{ steps.toolchain.outputs.node }}" }
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with: { toolchain: "${{ steps.toolchain.outputs.rust }}", targets: "${{ env.TARGET }}" }
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with: { workspaces: upstream, key: "${{ env.TARGET }}", cache-on-failure: true }
       - name: Patch
         run: tap/scripts/openidea/patch.sh upstream "$GITHUB_REPOSITORY" "$VERSION" "$(jq -r .openidea.server_pubkey tap/versions.json)"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -442,7 +593,7 @@ jobs:
 
   publish:
     name: Release and update cask
-    needs: [check, java-helpers, plugins, sign-servers, app]
+    needs: [check, vet, java-helpers, plugins, sign-servers, app]
     # Servers are optional: sign-servers is skipped when they aren't built.
     if: >-
       always() && needs.check.outputs.build == 'true' &&
@@ -463,6 +614,8 @@ jobs:
       RUST: ${{ needs.app.outputs.rust }}
       SERVERS: ${{ needs.check.outputs.servers }}
       FORCE: ${{ inputs.force }}
+      VET: ${{ needs.vet.outputs.summary }}
+      APPROVAL: ${{ needs.vet.outputs.needs_approval }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -501,6 +654,7 @@ jobs:
             echo "| Rust | $RUST |"
             echo "| macOS app | Apple Silicon, $signing |"
             echo "| Build run | $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID |"
+            echo "| Vetted | $VET$([ "$APPROVAL" = true ] && echo "; approved by a person" || echo "; nothing flagged") (report: the run's \`vet-report\` artifact) |"
             echo
             echo "Everything here was compiled from that commit with [scripts/openidea/patch.sh](https://github.com/$GITHUB_REPOSITORY/blob/main/scripts/openidea/patch.sh) applied:"
             echo "- in-app updater disabled; update with \`brew upgrade\`"
@@ -541,7 +695,7 @@ jobs:
           git pull --rebase origin main
           scripts/openidea/render-cask.sh "$VERSION" "$SHA256" "$NOTARIZED" > Casks/openidea.rb
           jq --arg v "$VERSION" --arg t "$TAG" --arg s "$SHA" \
-            '.openidea.version = $v | .openidea.commits[$t] = $s' versions.json > v.tmp && mv v.tmp versions.json
+            '.openidea.version = $v | .openidea.commits[$t] = $s | .openidea.vetted = $s' versions.json > v.tmp && mv v.tmp versions.json
           git add Casks/openidea.rb versions.json
           git commit -m "chore(openidea): release $VERSION from upstream ${SHA:0:12} [skip actions]"
           git push origin HEAD:main

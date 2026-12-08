@@ -39,12 +39,42 @@ The public keys are in [`versions.json`](../versions.json) under `.openidea`. Th
 the repo secrets `OPENIDEA_PLUGIN_SIGNING_KEY` and `OPENIDEA_SERVER_SIGNING_KEY`, created once with
 [`scripts/openidea/setup-keys.sh`](../scripts/openidea/setup-keys.sh).
 
+## Vetting the source
+
+Building from source proves the binary matches the upstream commit; the `vet` job checks what that
+commit does before anything is built. It never runs upstream code.
+
+| Check | What it looks at | Holds the build |
+|---|---|---|
+| Pattern scan ([`vet.py`](../scripts/openidea/vet.py)) | every line added since the last approved commit: hosts not in the [egress allowlist](../scripts/openidea/vet/egress-allowlist.txt), TLS/SSH checks turned off, reads of SSH keys, keychains or tokens, persistence, obfuscation, new process/socket/unsafe/FFI use, build scripts, executable binaries, and any change to a [critical path](../scripts/openidea/vet/critical-paths.txt) (signature checks, plugin sandbox, downloads, updaters, SSH, the app's permissions) | any finding |
+| Dependencies ([`vet-deps.sh`](../scripts/openidea/vet-deps.sh)) | the lockfiles of everything we build, against [OSV](https://osv.dev) (RustSec, GitHub advisories, OpenSSF malicious packages) | known-malicious package: **blocked**; advisory scored 7.0+ not in [accepted-advisories.txt](../scripts/openidea/vet/accepted-advisories.txt): approval |
+| AI review ([`vet_ai.py`](../scripts/openidea/vet_ai.py)) | Claude reads the code around every finding and every critical-path change, looking for malicious intent and bugdoors. It can only add concerns, never clear a finding; a refusal or error counts as a concern | any concern |
+
+Upstream changes around 2,500 files a release, so most releases will be held. A held run waits in the
+`openidea-vet` environment: read the run's summary (the full report is the `vet-report` artifact),
+then approve or reject it. Approved commits become the new baseline (`versions.json` →
+`.openidea.vetted`), so each review covers only what changed since.
+
+The first run has no baseline, so it inventories the whole tree:
+
+```sh
+gh workflow run openidea.yml -R core0-io/homebrew-tap -f tag=v0.1.58 -f vet_only=true
+```
+
+The AI review needs an Anthropic API key (`gh secret set ANTHROPIC_API_KEY -R core0-io/homebrew-tap`);
+without one, the pattern scan and OSV decide alone. It costs about $2 a release on Claude Opus 5.5.
+
+Release builds use no caches (no `rust-cache`, no pnpm store): upstream build scripts could otherwise
+leave compiled code behind for the next release's build.
+
 ## Not covered
 
 - **Language servers and tools** that the IDE offers to install come from each project's own official
   releases (clangd, jdtls, clojure-lsp, …), as in any editor.
-- **The source itself.** Building from source proves the binary matches the upstream commit. It doesn't
-  vet what that commit does, or the npm and crates dependencies its lockfiles pin.
+- **Proof of absence.** The vet finds what its patterns, OSV and an AI reviewer can see in a diff. A
+  well-hidden backdoor in ordinary-looking code can pass all three; the approval step is where a
+  person decides how far to trust that. Dependencies are checked for known advisories and malicious
+  packages, not reviewed line by line.
 
 ## Manual runs
 
@@ -53,6 +83,7 @@ gh workflow run openidea.yml -R core0-io/homebrew-tap                    # lates
 gh workflow run openidea.yml -R core0-io/homebrew-tap -f tag=v0.1.57     # a specific tag
 gh workflow run openidea.yml -R core0-io/homebrew-tap -f force=true      # rebuild the current one
 gh workflow run openidea.yml -R core0-io/homebrew-tap -f build_servers=true   # include openidea-server
+gh workflow run openidea.yml -R core0-io/homebrew-tap -f tag=v0.1.58 -f vet_only=true   # vet only; sets the baseline
 ```
 
 If upstream changes the code `patch.sh` edits, the run fails on purpose. Review the upstream change,

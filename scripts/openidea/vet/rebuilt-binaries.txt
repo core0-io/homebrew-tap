@@ -1,0 +1,6 @@
+# Binaries upstream commits that we never ship: we rebuild them from source or they're removed.
+java/*.jar
+plugins/official/*/dist/plugin.wasm
+# Windows-only (conpty), not in macOS builds
+*.exe
+*.dll

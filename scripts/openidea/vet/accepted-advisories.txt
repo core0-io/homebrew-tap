@@ -1,0 +1,4 @@
+# Advisories scored 7.0+ (CVSS) that were reviewed and accepted, so they don't hold a release.
+# Lower scores are reported but never hold one; MAL- (known-malicious packages) always blocks.
+# ID   package   why accepted (date)
+GHSA-hrxw-jjj6-2g2j   dompurify 3.4.17   upstream's to fix; sanitizer bypass in the app's own UI, no untrusted HTML by default (baseline v0.1.58, 2026-12-08)
