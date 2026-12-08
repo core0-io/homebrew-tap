@@ -61,11 +61,13 @@ The first run has no baseline, so it inventories the whole tree:
 gh workflow run openidea.yml -R core0-io/homebrew-tap -f tag=v0.1.58 -f vet_only=true
 ```
 
-The AI review needs an Anthropic API key (`gh secret set ANTHROPIC_API_KEY -R core0-io/homebrew-tap`);
-without one, the pattern scan and OSV decide alone. It costs about $2 a release on Claude Opus 5.5.
-
 Release builds use no caches (no `rust-cache`, no pnpm store): upstream build scripts could otherwise
-leave compiled code behind for the next release's build.
+leave compiled code behind for the next release's build. The one thing carried over is a helper jar
+whose upstream folder, build recipe and JDK haven't changed: each release publishes its jars and
+`java-helpers.json`, and the next build reuses a jar only after checking its key, its hash and its
+build provenance (this workflow, on `main`, GitHub-hosted runners)
+([`reuse-java-helpers.sh`](../scripts/openidea/reuse-java-helpers.sh)). `force` rebuilds them all.
+Plugins are always compiled: they build against upstream's `sdk/`, which changes every release.
 
 ## Not covered
 

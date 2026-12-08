@@ -7,12 +7,15 @@
 # Every build is meant to be reproducible, so each result is compared byte for byte with the jar
 # upstream committed, and the result goes in the report. Either way, ours is the one used.
 #
-#   build-java-helpers.sh <upstream-dir> <out-dir>
-#   (needs JAVA_HOME = a JDK 25, python3, curl; writes <out-dir>/java/<name>/<jar> and <out-dir>/report.md)
+#   build-java-helpers.sh <upstream-dir> <out-dir> [<name>...]
+#   (needs JAVA_HOME = a JDK 25, python3, curl; writes <out-dir>/java/<name>/<jar> and adds a row
+#   per jar to <out-dir>/report.md. Builds the named jars, or all six.)
 set -euo pipefail
 
 src="$(cd "${1:?upstream checkout}" && pwd)"
 out="$(mkdir -p "${2:?out dir}" && cd "$2" && pwd)"
+shift 2
+only=" $* "
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
@@ -52,13 +55,14 @@ done
 export PATH="$JAVA_HOME/bin:$PATH"
 java -version 2>&1 | head -1
 
-{
+[ -s "$out/report.md" ] || {
   echo "| Helper jar | Rebuilt from source | Same bytes as upstream's committed jar |"
   echo "|---|---|---|"
 } > "$out/report.md"
 
 build() {
   local name="$1" jar="$2"; shift 2
+  [ "$only" = "  " ] || [[ "$only" == *" $name "* ]] || return 0
   local dir="$src/java/$name"
   cp "$dir/$jar" "$work/upstream-$jar"
   rm "$dir/$jar"
@@ -81,4 +85,7 @@ build junit-runner  openidea-junit-runner.jar
 build jvm-inspect   openidea-jvm-inspect.jar   "$work/jdtls"
 build kotlin-bridge openidea-kotlin-bridge.jar "$work/jdtls" "$maven"
 
+for name in $only; do
+  [ -f "$out/java/$name/openidea-$name.jar" ] || { echo "unknown helper jar: $name" >&2; exit 1; }
+done
 cat "$out/report.md"

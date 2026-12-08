@@ -320,6 +320,8 @@ jobs:
   # The helper jars upstream commits pre-built under java/ and embeds in the app and the server
   # (include_bytes!), rebuilt from source: six with upstream's own build.py, plus the patched
   # Lombok agent from projectlombok/lombok and pinned PR commits. Compared with upstream's jars.
+  # A jar whose source folder, recipe and JDK are unchanged since our last release is reused from
+  # that release after its provenance is verified (reuse-java-helpers.sh); force rebuilds them all.
   java-helpers:
     name: Java helper jars
     needs: [check, vet, approve]
@@ -328,21 +330,48 @@ jobs:
       (needs.approve.result == 'success' || needs.approve.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      attestations: read
     env:
       SHA: ${{ needs.check.outputs.sha }}
+      VERSION: ${{ needs.check.outputs.version }}
+      FORCE: ${{ inputs.force }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { path: tap }
+        with: { path: tap, ref: "${{ github.event.repository.default_branch }}" }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { repository: "${{ env.UPSTREAM }}", ref: "${{ env.SHA }}", path: upstream, persist-credentials: false }
       - run: '[ "$(git -C upstream rev-parse HEAD)" = "$SHA" ]'
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with: { distribution: temurin, java-version: "25" }
       - run: sudo apt-get update && sudo apt-get install -y ant
+      - name: Reuse unchanged jars
+        run: |
+          set -euo pipefail
+          prev="$(jq -r '.openidea.version // ""' tap/versions.json)"
+          if [ "$FORCE" = true ] || [ -z "$prev" ]; then
+            echo "building every jar (force, or no previous release)"
+            release=none
+          else
+            release="openidea-v$prev"
+          fi
+          tap/scripts/openidea/reuse-java-helpers.sh fetch upstream helpers "$release"
       - name: Build helper jars
-        run: tap/scripts/openidea/build-java-helpers.sh upstream helpers
+        run: |
+          set -euo pipefail
+          mapfile -t six < <(grep -vx lombok helpers/build.txt || true)
+          if [ "${#six[@]}" -gt 0 ]; then tap/scripts/openidea/build-java-helpers.sh upstream helpers "${six[@]}"; fi
       - name: Build Lombok agent
-        run: tap/scripts/openidea/build-lombok.sh upstream helpers
+        run: |
+          set -euo pipefail
+          if grep -qx lombok helpers/build.txt; then tap/scripts/openidea/build-lombok.sh upstream helpers; fi
+      - name: Manifest
+        run: |
+          set -euo pipefail
+          rm helpers/build.txt
+          tap/scripts/openidea/reuse-java-helpers.sh manifest upstream helpers "openidea-v$VERSION"
       - run: cat helpers/report.md helpers/report-lombok.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: java-helpers, path: helpers/, if-no-files-found: error }
@@ -614,8 +643,10 @@ jobs:
         run: |
           set -euo pipefail
           [ "$(shasum -a 256 OpenIDEA_*.zip | cut -d' ' -f1)" = "$SHA256" ] || { echo "::error::app changed in transit"; exit 1; }
+          # The helper jars and their manifest, so the next release can reuse unchanged ones.
+          cp ../helpers/java/*/*.jar ../helpers/java-helpers.json .
           shopt -s nullglob
-          shasum -a 256 *.zip *.oiplugin *.gz plugins-index.json > SHA256SUMS
+          shasum -a 256 *.zip *.oiplugin *.gz *.jar plugins-index.json java-helpers.json > SHA256SUMS
           cat SHA256SUMS
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
