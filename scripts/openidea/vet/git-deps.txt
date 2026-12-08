@@ -1,0 +1,4 @@
+# Git dependencies upstream may use: <fork> <the project it forks> <that project's branch>.
+# vet_supply.py reviews each fork's own commits on top of the branch; a git dependency on a
+# repository not listed here holds the release.
+https://github.com/l0ng-ai/sqlx https://github.com/launchbadge/sqlx main

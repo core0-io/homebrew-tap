@@ -48,7 +48,7 @@ commit does before anything is built. It never runs upstream code.
 |---|---|---|
 | Pattern scan ([`vet.py`](../scripts/openidea/vet.py)) | every line added since the last approved commit: hosts not in the [egress allowlist](../scripts/openidea/vet/egress-allowlist.txt), TLS/SSH checks turned off, reads of SSH keys, keychains or tokens, persistence, obfuscation, new process/socket/unsafe/FFI use, build scripts, executable binaries, and any change to a [critical path](../scripts/openidea/vet/critical-paths.txt) (signature checks, plugin sandbox, downloads, updaters, SSH, the app's permissions) | any finding |
 | Dependencies ([`vet-deps.sh`](../scripts/openidea/vet-deps.sh)) | the lockfiles of everything we build, against [OSV](https://osv.dev) (RustSec, GitHub advisories, OpenSSF malicious packages) | known-malicious package: **blocked**; advisory scored 7.0+ not in [accepted-advisories.txt](../scripts/openidea/vet/accepted-advisories.txt): approval |
-| AI review ([`vet_ai.py`](../scripts/openidea/vet_ai.py)) | Claude reads the code around every finding and every critical-path change, looking for malicious intent and bugdoors. It can only add concerns, never clear a finding; a refusal or error counts as a concern | any concern |
+| Supply chain ([`vet_supply.py`](../scripts/openidea/vet_supply.py)) | packages not from crates.io or the npm registry with an integrity hash; git dependencies, which must be forks listed in [git-deps.txt](../scripts/openidea/vet/git-deps.txt) and whose own commits on top of the project they fork are diffed and pattern-scanned; new packages; every added or upgraded crate, downloaded and checked against `Cargo.lock`, for build scripts, proc macros and prebuilt binaries | a new package, a new fork revision, a crate that gains a build script, becomes a proc macro or adds binaries, a new crate with any of those, or an unlisted source |
 
 Upstream changes around 2,500 files a release, so most releases will be held. A held run waits in the
 `openidea-vet` environment: read the run's summary (the full report is the `vet-report` artifact),
@@ -71,10 +71,10 @@ leave compiled code behind for the next release's build.
 
 - **Language servers and tools** that the IDE offers to install come from each project's own official
   releases (clangd, jdtls, clojure-lsp, …), as in any editor.
-- **Proof of absence.** The vet finds what its patterns, OSV and an AI reviewer can see in a diff. A
-  well-hidden backdoor in ordinary-looking code can pass all three; the approval step is where a
-  person decides how far to trust that. Dependencies are checked for known advisories and malicious
-  packages, not reviewed line by line.
+- **Proof of absence.** The vet finds what its patterns and OSV can see in a diff. A well-hidden
+  backdoor in ordinary-looking code can pass all of it; the approval step is where a person decides
+  how far to trust that. Dependencies are checked for known advisories, malicious packages, where
+  they come from and what runs at build time, not reviewed line by line.
 
 ## Manual runs
 

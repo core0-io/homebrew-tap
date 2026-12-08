@@ -44,5 +44,6 @@ src-tauri/src/lib.rs
 mise.toml
 rust-toolchain*
 pnpm-workspace.yaml
+patches/*
 .npmrc
 vendor/*

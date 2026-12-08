@@ -10,8 +10,9 @@ name: OpenIDEA
 # We can't receive upstream's webhooks, so a daily schedule polls for new releases.
 #
 # Nothing is built until the source is vetted (the vet job): what changed since the last upstream
-# commit a person approved is scanned for malicious patterns, checked against OSV and reviewed by
-# Claude. Any finding holds the build for approval in the openidea-vet environment.
+# commit a person approved is scanned for malicious patterns, its dependencies are checked against
+# OSV and for supply-chain changes (new packages, forks, build code), and any finding holds the
+# build for approval in the openidea-vet environment.
 
 on:
   schedule:
@@ -158,22 +159,11 @@ jobs:
           scripts/openidea/vet-deps.sh "$RUNNER_TEMP/osv-scanner" "$RUNNER_TEMP/up" vet || code=$?
           case "$code" in 0 | 10 | 20) ;; *) exit "$code" ;; esac
           echo "code=$code" >> "$GITHUB_OUTPUT"
-      - name: AI review
-        id: ai
-        env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      - name: Supply chain
         run: |
           set -euo pipefail
-          if [ -z "$ANTHROPIC_API_KEY" ]; then
-            echo "::warning::ANTHROPIC_API_KEY is not set: no AI review, the pattern scan and OSV decide alone"
-            printf '## AI review\n\nNot configured (no `ANTHROPIC_API_KEY` secret).\n' > vet/ai.md
-            echo "ran=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install -q anthropic==2.18.0
-          "$RUNNER_TEMP/venv/bin/python" -I scripts/openidea/vet_ai.py --repo "$RUNNER_TEMP/up" --findings vet/findings.json --out vet
-          echo "ran=true" >> "$GITHUB_OUTPUT"
+          python3 -I scripts/openidea/vet_supply.py --repo "$RUNNER_TEMP/up" --head "$SHA" ${BASE:+--base "$BASE"} \
+            --config scripts/openidea/vet --out vet
       - name: Decide
         id: decide
         env:
@@ -182,19 +172,11 @@ jobs:
           set -euo pipefail
           mode="$(jq -r .mode vet/findings.json)"
           n="$(jq '.findings | length' vet/findings.json)"
-          ai="$( [ -f vet/ai.json ] && jq '.concerns | length' vet/ai.json || echo 0)"
-          malicious="$( [ -f vet/ai.json ] && jq '[.concerns[] | select(.severity == "malicious")] | length' vet/ai.json || echo 0)"
-          {
-            [ "$malicious" = 0 ] || echo "> 🛑 **The AI review reports $malicious concern(s) as malicious.** Read them before approving."
-            cat vet/ai.md
-            echo
-            cat vet/deps.md
-            echo
-            cat vet/report.md
-          } > vet/summary.md
+          supply="$(jq '.findings | length' vet/supply.json)"
+          cat vet/supply.md vet/deps.md vet/report.md > vet/summary.md
           # The job summary has a 1 MiB limit; the full report is in the vet-report artifact.
           head -c 1000000 vet/summary.md >> "$GITHUB_STEP_SUMMARY"
-          summary="$mode review: $n scanner findings, $ai AI concerns, dependency check $( case "$DEPS" in 0) echo passed;; 10) echo "needs approval";; 20) echo "found a malicious package";; esac)"
+          summary="$mode review: $n scanner findings, $supply supply-chain findings, advisories $( case "$DEPS" in 0) echo passed;; 10) echo "needs approval";; 20) echo "found a malicious package";; esac)"
           echo "summary=$summary" >> "$GITHUB_OUTPUT"
           echo "$summary"
           if [ "$DEPS" = 20 ]; then
@@ -202,7 +184,7 @@ jobs:
             exit 1
           fi
           # A baseline is always approved by a person; after that, any finding or concern holds the build.
-          if [ "$mode" = full ] || [ "$n" != 0 ] || [ "$ai" != 0 ] || [ "$DEPS" = 10 ]; then
+          if [ "$mode" = full ] || [ "$n" != 0 ] || [ "$supply" != 0 ] || [ "$DEPS" = 10 ]; then
             echo "needs_approval=true" >> "$GITHUB_OUTPUT"
             echo "::notice::held for approval in the openidea-vet environment: $summary"
           else
