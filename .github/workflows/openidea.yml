@@ -404,7 +404,7 @@ jobs:
           bin="$APP/Contents/MacOS/openidea"
           codesign --verify --deep --strict --verbose=2 "$APP"
           [ "$NOTARIZED" != true ] || { xcrun stapler validate "$APP"; spctl -a -vv -t exec "$APP"; }
-          lipo -archs "$bin" | grep -qx arm64
+          grep -qx arm64 <<< "$(lipo -archs "$bin")"
           # The patches and our keys are in the binary.
           ours="https://github.com/$GITHUB_REPOSITORY/releases/download"
           grep -qaF "$ours/openidea-v$VERSION/plugins-index.json" "$bin" || { echo "::error::plugin index patch missing"; exit 1; }
