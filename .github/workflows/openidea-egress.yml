@@ -35,6 +35,7 @@ jobs:
           gh release download "openidea-v$v" -R "$GITHUB_REPOSITORY" -p "OpenIDEA_${v}_aarch64.app.zip" -D app
           gh attestation verify app/*.zip --repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/openidea.yml"
       - name: Run and record
+        timeout-minutes: 10
         run: scripts/openidea/egress-check.sh app/OpenIDEA_*.zip egress "$SECONDS_TO_RUN"
       - if: always()
         run: '[ ! -f egress/egress.md ] || cat egress/egress.md >> "$GITHUB_STEP_SUMMARY"'

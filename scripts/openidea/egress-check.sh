@@ -23,12 +23,14 @@ bin="$app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable
 ifconfig | awk '$1 == "inet" || $1 == "inet6" {print $2}' > "$work/local"
 sudo dscacheutil -flushcache
 sudo killall -HUP mDNSResponder || true
-sudo tcpdump -i pktap,all -k NP -n -s 600 -w "$work/capture.pcapng" 2> "$work/tcpdump.err" &
-capture=$!
+echo "starting capture"
+sudo tcpdump -i pktap,all -k NP -n -s 600 -w "$work/capture.pcapng" 2> "$work/tcpdump.err" < /dev/null &
 sleep 3
+pgrep -x tcpdump >/dev/null || { cat "$work/tcpdump.err"; echo "tcpdump didn't start" >&2; exit 1; }
 
 mkdir -p "$work/home"
-HOME="$work/home" "$bin" > "$out/app.log" 2>&1 &
+echo "starting the app for ${seconds}s"
+HOME="$work/home" "$bin" > "$out/app.log" 2>&1 < /dev/null &
 app_pid=$!
 echo "$app_pid" > "$work/pids"
 # The app's process tree, sampled each second (helpers it starts are its connections too).
@@ -41,16 +43,20 @@ for _ in $(seq "$seconds"); do
   kill -0 "$app_pid" 2>/dev/null || { echo "::warning::the app exited after $((SECONDS))s; see app.log"; break; }
 done
 sort -u "$work/pids" -o "$work/pids"
-pkill -TERM -P "$app_pid" 2>/dev/null || true
-kill -TERM "$app_pid" 2>/dev/null || true
-sleep 3
-sudo kill -INT "$capture" || true
-wait "$capture" 2>/dev/null || true
+echo "stopping the app ($(grep -c . "$work/pids") processes seen)"
+# Each process the app started, then the app; whatever ignores TERM gets KILL.
+while read -r p; do kill -TERM "$p" 2>/dev/null || true; done < "$work/pids"
+sleep 5
+while read -r p; do kill -KILL "$p" 2>/dev/null || true; done < "$work/pids"
+echo "stopping capture"
+sudo pkill -INT -x tcpdump || true
+for _ in $(seq 15); do pgrep -x tcpdump >/dev/null || break; sleep 1; done
+sudo pkill -KILL -x tcpdump || true
 
 # WebKit loads the app's pages in shared out-of-process services; nothing else on the runner uses them.
 echo "com.apple.WebKit" >> "$work/pids"
 # shellcheck disable=SC2024 # the output is ours to write; only reading the capture needs root
-sudo tcpdump -n -k NP -r "$work/capture.pcapng" > "$out/capture.txt" 2>> "$work/tcpdump.err" || true
+sudo tcpdump -n -k NP -r "$work/capture.pcapng" > "$out/capture.txt" 2>> "$work/tcpdump.err" < /dev/null || true
 cp "$work/pids" "$out/pids.txt"
 cp "$work/tcpdump.err" "$out/tcpdump.log"
 echo "$(wc -l < "$out/capture.txt") packets captured; app processes: $(grep -c '^[0-9]' "$work/pids")"
