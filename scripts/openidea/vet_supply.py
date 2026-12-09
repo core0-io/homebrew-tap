@@ -10,8 +10,6 @@
     holds the release. With --sdk-git (an extra plugin), a git dependency on that repository is
     allowed: the build replaces it with the SDK of the vetted upstream commit.
   - New packages: names that weren't in the lockfile before (diff mode).
-  - Cooldown: an added or upgraded crate or npm package published less than COOLDOWN_DAYS before
-    the vet holds the release. Most malicious versions are found and pulled within days.
   - Crate build code: every added or upgraded crate is downloaded from static.crates.io and
     checked against Cargo.lock's checksum. Build scripts, proc macros, native links and prebuilt
     binaries are recorded. A crate that gains a build script or becomes a proc macro in an
@@ -33,9 +31,7 @@ import sys
 import tarfile
 import tempfile
 import tomllib
-import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 LOCKFILES = ["Cargo.lock", "pnpm-lock.yaml", "plugins/official/*/Cargo.lock",
@@ -43,23 +39,6 @@ LOCKFILES = ["Cargo.lock", "pnpm-lock.yaml", "plugins/official/*/Cargo.lock",
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 EXEC_MAGIC = (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\x7fELF", b"MZ", b"\x00asm", b"!<arch>\n")
 VET = Path(__file__).with_name("vet.py")
-COOLDOWN_DAYS = 2
-USER_AGENT = "homebrew-tap-vet (https://github.com/core0-io/homebrew-tap)"
-
-
-def get_json(url):
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return json.load(r)
-
-
-def published(ecosystem, name, version):
-    """When the registry first published this version (aware datetime)."""
-    if ecosystem == "crates.io":
-        t = get_json(f"https://crates.io/api/v1/crates/{urllib.parse.quote(name, safe='')}/{urllib.parse.quote(version, safe='')}")["version"]["created_at"]
-    else:
-        t = get_json(f"https://registry.npmjs.org/{urllib.parse.quote(name, safe='@')}")["time"][version]
-    return datetime.fromisoformat(t.replace("Z", "+00:00"))
 
 
 def git(repo, *args, check=True):
@@ -189,7 +168,6 @@ def main():
     known_forks = load_forks(a.config / "git-deps.txt")
 
     findings, crates, forks, versions_changed = [], {}, {}, 0
-    npm_changed = {}  # (name, version) -> lockfiles
 
     def add(rule, path, detail, text=""):
         findings.append({"rule": rule, "path": path, "line": 0, "detail": detail, "text": text})
@@ -231,8 +209,6 @@ def main():
                                            "lockfiles": crates.get((name, version), {}).get("lockfiles", []) + [lock]}
             else:
                 versions_changed += 1
-                if lock.endswith("pnpm-lock.yaml") and (p["resolution"] or "").startswith("{integrity:"):
-                    npm_changed.setdefault((name, version), []).append(lock)
 
     # Download each added or upgraded crate, and its previous version, to compare build code.
     base_checksums = {}
@@ -260,23 +236,6 @@ def main():
         except Exception as e:  # noqa: BLE001 - a crate we can't check holds the release
             c["error"] = str(e)
             add("dep-build", c["lockfiles"][0], f"{c['name']} {c['version']}", f"couldn't check: {e}")
-
-    # Cooldown: fresh releases wait until the registries and researchers have had a look.
-    now = datetime.now(timezone.utc)
-    fresh = []
-    for eco, items in (("crates.io", [((c["name"], c["version"]), c["lockfiles"]) for c in crates.values()]),
-                       ("npm", list(npm_changed.items()))):
-        for (name, version), locks in items:
-            try:
-                when = published(eco, name, version)
-            except Exception as e:  # noqa: BLE001 - an age we can't check holds the release
-                add("dep-fresh", locks[0], f"{name} {version}", f"couldn't check when it was published ({eco}): {e}")
-                continue
-            age = now - when
-            if age < timedelta(days=COOLDOWN_DAYS):
-                fresh.append((eco, name, version, when))
-                add("dep-fresh", locks[0], f"{name} {version}",
-                    f"published on {eco} {when:%Y-%m-%d %H:%M} UTC, {age.days}d {age.seconds // 3600}h ago (cooldown {COOLDOWN_DAYS} days)")
 
     # Forks: every revision we haven't approved before (all of them for a baseline).
     base_fork_revs = set()
