@@ -50,6 +50,20 @@ installs, so signing happens afterwards on a fresh runner that runs nothing buil
   [`scripts/apple/sign-app.sh`](../scripts/apple/sign-app.sh) re-signs it with our Developer ID and
   notarizes it, once the Apple secrets exist.
 
+## Dependency fixes
+
+When OSV reports an advisory with a fixed version, the vet moves that dependency to its newest
+version within the range upstream already allows, by changing the lockfiles only
+([`lock-updates.sh`](../scripts/openidea/lock-updates.sh): `cargo update -p`, and `pnpm update
+--lockfile-only` with scripts and the pnpmfile disabled). No manifest or code changes, so a fix
+outside upstream's version range (e.g. `heapless` 0.8 → 0.9) stays open.
+
+The fixes get the same checks as any upgrade (publishers, a diff of each package, OSV again). If
+any check flags them they're dropped and the build uses upstream's lockfiles, without holding the
+release. The builds apply them
+([`lock-fallback.sh`](../scripts/openidea/lock-fallback.sh)); a build that fails with them is
+redone with upstream's lockfiles. The vet summary and the release notes list what moved.
+
 ## Extra plugins
 
 Besides the official plugins, each release builds the plugins listed in

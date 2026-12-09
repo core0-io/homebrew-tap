@@ -26,8 +26,11 @@ while read -r f; do args+=(-L "$up/$f"); done < <(git -C "$up" ls-files Cargo.lo
 grep -v '^#' "$accepted" | awk 'NF {print $1}' > "$out/accepted.txt"
 jq --arg up "$up/" --rawfile acc "$out/accepted.txt" '
   ($acc | split("\n") | map(select(length > 0))) as $accepted
-  | [.results[]? | (.source.path | ltrimstr($up)) as $file | .packages[]? | .package as $p | .groups[]?
-     | {ids, score: ((.max_severity // "") | tonumber? // null), package: "\($p.name)@\($p.version)", ecosystem: $p.ecosystem, file: $file}]
+  | [.results[]? | (.source.path | ltrimstr($up)) as $file | .packages[]? | .package as $p | (.vulnerabilities // []) as $vulns
+     | .groups[]? | .ids as $ids
+     | {ids, score: ((.max_severity // "") | tonumber? // null), package: "\($p.name)@\($p.version)", ecosystem: $p.ecosystem, file: $file,
+        fixed: ([$vulns[] | select(.id as $i | $ids | index($i)) | .affected[]? | select(.package.name == $p.name)
+                 | .ranges[]?.events[]? | .fixed // empty] | unique | join(", ") | select(. != "") // null)}]
   | group_by(.ids[0] + .package) | map(.[0] + {files: map(.file)} | del(.file))
   | map(. + {malicious: any(.ids[]; startswith("MAL-")), accepted: any(.ids[]; IN($accepted[]))})
   | map(. + {holds: (.malicious or ((.score // 0) >= 7 and (.accepted | not)))})
