@@ -36,19 +36,23 @@ while IFS=$'\t' read -r lock pkg; do
     echo "pnpm update $name ($lock)" >> "$log"
     ws=()
     [ "$dir" = "$up" ] || ws=(--ignore-workspace)
-    # Indirect dependencies too (--depth Infinity); nothing runs: no scripts, no pnpmfile.
-    (cd "$dir" && pnpm update "$name" --lockfile-only --ignore-scripts --ignore-pnpmfile --depth Infinity \
+    # Indirect dependencies too (--depth Infinity); package.json ranges kept (--no-save); nothing
+    # runs: no scripts, no pnpmfile.
+    (cd "$dir" && pnpm update "$name" --no-save --lockfile-only --ignore-scripts --ignore-pnpmfile --depth Infinity \
       "${ws[@]}" --reporter=append-only) >> "$log" 2>&1 ||
       echo "  could not update: kept $version" >> "$log"
     ;;
   esac
 done <<< "$fixable"
 
-# Only lockfiles may change.
-changed="$(git -C "$up" status --porcelain | awk '{print $2}')"
-if [ -n "$changed" ] && grep -vE '(^|/)(Cargo\.lock|pnpm-lock\.yaml)$' <<< "$changed"; then
-  echo "lock updates changed files other than lockfiles" >&2
-  exit 1
+# Only lockfiles may change: if anything else did, no fixes at all (the build uses upstream's).
+dropped=""
+others="$(git -C "$up" status --porcelain --untracked-files=all | awk '{print $2}' | grep -vE '(^|/)(Cargo\.lock|pnpm-lock\.yaml)$' || true)"
+if [ -n "$others" ]; then
+  dropped="the updates also changed $(tr '\n' ' ' <<< "$others")"
+  echo "::warning::dependency fixes dropped: $dropped"
+  git -C "$up" checkout -q -- .
+  git -C "$up" clean -qfd
 fi
 git -C "$up" diff --no-ext-diff --no-textconv --binary > "$out/lock-updates.patch"
 
@@ -56,7 +60,9 @@ git -C "$up" diff --no-ext-diff --no-textconv --binary > "$out/lock-updates.patc
 {
   echo "## Dependency fixes beyond upstream"
   echo
-  if [ ! -s "$out/lock-updates.patch" ]; then
+  if [ -n "$dropped" ]; then
+    echo "**Dropped:** $dropped; the build uses upstream's lockfiles."
+  elif [ ! -s "$out/lock-updates.patch" ]; then
     echo "No lockfile changes: no advisory has a fix within the versions upstream allows."
   else
     echo "Lockfile-only updates to dependencies with a fixed advisory (the builds use them, and fall back to upstream's lockfiles if a build fails):"
