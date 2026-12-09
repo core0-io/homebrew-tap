@@ -59,6 +59,7 @@ jobs:
       version: ${{ steps.check.outputs.version }}
       sha: ${{ steps.check.outputs.sha }}
       servers: ${{ steps.check.outputs.servers }}
+      extras: ${{ steps.check.outputs.extras }}
     env:
       GH_TOKEN: ${{ github.token }}
       INPUT_TAG: ${{ inputs.tag }}
@@ -115,6 +116,8 @@ jobs:
             echo "version=${tag#v}"
             echo "sha=$sha"
             echo "servers=$([ "$BUILD_SERVERS" = true ] && echo true || echo false)"
+            # Extra plugins (extra-plugins.txt), each resolved to the commit vetted and built.
+            echo "extras=$(scripts/openidea/extra-plugins.sh resolve)"
           } >> "$GITHUB_OUTPUT"
 
   # Vets upstream source before anything is built. Runs none of upstream's code: git reads it
@@ -164,20 +167,33 @@ jobs:
           set -euo pipefail
           python3 -I scripts/openidea/vet_supply.py --repo "$RUNNER_TEMP/up" --head "$SHA" ${BASE:+--base "$BASE"} \
             --config scripts/openidea/vet --out vet
+      - name: Extra plugins
+        id: extras
+        env:
+          EXTRAS: ${{ needs.check.outputs.extras }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$EXTRAS" > "$RUNNER_TEMP/extras.json"
+          read -r holding code < <(scripts/openidea/extra-plugins.sh vet "$RUNNER_TEMP/extras.json" "$RUNNER_TEMP/osv-scanner" vet)
+          echo "holding=$holding" >> "$GITHUB_OUTPUT"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
       - name: Decide
         id: decide
         env:
           DEPS: ${{ steps.deps.outputs.code }}
+          EXTRA: ${{ steps.extras.outputs.holding }}
+          EXTRA_DEPS: ${{ steps.extras.outputs.code }}
         run: |
           set -euo pipefail
+          [ "$EXTRA_DEPS" -le "$DEPS" ] || DEPS="$EXTRA_DEPS"
           mode="$(jq -r .mode vet/findings.json)"
           n="$(jq '.holding' vet/findings.json)"
           listed="$(jq '[.findings[] | select(.holds | not)] | length' vet/findings.json)"
           supply="$(jq '.findings | length' vet/supply.json)"
-          cat vet/supply.md vet/deps.md vet/report.md > vet/summary.md
+          cat vet/supply.md vet/deps.md vet/report.md vet/extra.md > vet/summary.md
           # The job summary has a 1 MiB limit; the full report is in the vet-report artifact.
           head -c 1000000 vet/summary.md >> "$GITHUB_STEP_SUMMARY"
-          summary="$mode review: $n scanner findings (plus $listed listed only), $supply supply-chain findings, advisories $( case "$DEPS" in 0) echo passed;; 10) echo "needs approval";; 20) echo "found a malicious package";; esac)"
+          summary="$mode review: $n scanner findings (plus $listed listed only), $supply supply-chain findings, $EXTRA in extra plugins, advisories $( case "$DEPS" in 0) echo passed;; 10) echo "needs approval";; 20) echo "found a malicious package";; esac)"
           echo "summary=$summary" >> "$GITHUB_OUTPUT"
           echo "$summary"
           if [ "$DEPS" = 20 ]; then
@@ -185,7 +201,7 @@ jobs:
             exit 1
           fi
           # A baseline is always approved by a person; after that, any finding or concern holds the build.
-          if [ "$mode" = full ] || [ "$n" != 0 ] || [ "$supply" != 0 ] || [ "$DEPS" = 10 ]; then
+          if [ "$mode" = full ] || [ "$n" != 0 ] || [ "$supply" != 0 ] || [ "$EXTRA" != 0 ] || [ "$DEPS" = 10 ]; then
             echo "needs_approval=true" >> "$GITHUB_OUTPUT"
             echo "::notice::held for approval in the openidea-vet environment: $summary"
           else
@@ -221,6 +237,7 @@ jobs:
     env:
       TAG: ${{ needs.check.outputs.tag }}
       SHA: ${{ needs.check.outputs.sha }}
+      EXTRAS: ${{ needs.check.outputs.extras }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { ref: "${{ github.event.repository.default_branch }}" }
@@ -228,14 +245,17 @@ jobs:
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          jq --arg s "$SHA" '.openidea.vetted = $s' versions.json > v.tmp && mv v.tmp versions.json
+          jq --arg s "$SHA" --argjson e "$EXTRAS" \
+            '.openidea.vetted = $s | reduce $e[] as $x (.; .openidea.extra_plugins[$x.repo].vetted = $x.commit)' \
+            versions.json > v.tmp && mv v.tmp versions.json
           git add versions.json
           git commit -m "chore(openidea): vet upstream $TAG (${SHA:0:12}) as the baseline [skip actions]"
           git push origin HEAD:${{ github.event.repository.default_branch }}
 
   # The official plugins (upstream plugins/official), compiled from source. Upstream commits
   # pre-built .wasm files; they are deleted here so nothing ships that we didn't build.
-  # Community plugins are not offered.
+  # Community plugins are not offered, apart from the vetted extra plugins (extra-plugins.txt),
+  # built at the commit the vet covered and against this commit's SDK.
   plugins:
     name: Official plugins
     needs: [check, vet, approve]
@@ -280,6 +300,21 @@ jobs:
             fi
           done
           cargo build --release --locked -p ide-host --bin openidea-plugin
+      - name: Extra plugins
+        env:
+          EXTRAS: ${{ needs.check.outputs.extras }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$EXTRAS" > "$RUNNER_TEMP/extras.json"
+          tap/scripts/openidea/extra-plugins.sh fetch "$RUNNER_TEMP/extras.json" upstream
+          # One that doesn't build against this SDK is left out of the release, not fatal.
+          for dir in upstream/plugins/extra/*/; do
+            [ -d "$dir" ] || continue
+            if ! upstream/plugins/build.sh "$dir"; then
+              echo "::warning::$(basename "$dir") doesn't build against this upstream SDK; it is left out of this release"
+              rm -rf "$dir"
+            fi
+          done
       - name: Pack and index (throwaway key)
         run: |
           set -euo pipefail
@@ -291,13 +326,26 @@ jobs:
           base="https://github.com/$GITHUB_REPOSITORY/releases/download/openidea-v$VERSION"
           mkdir -p "$out"
           openssl genpkey -algorithm ed25519 -outform DER | tail -c 32 | base64 > "$key"
-          for dir in upstream/plugins/official/*/; do
+          # One folder per publisher (the id's prefix): the tool indexes one publisher at a time.
+          by="$RUNNER_TEMP/by-publisher"
+          for dir in upstream/plugins/official/*/ upstream/plugins/extra/*/; do
+            [ -f "$dir/plugin.toml" ] || continue
             id="$(sed -n 's/^id *= *"\(.*\)".*/\1/p' "$dir/plugin.toml" | head -1)"
             version="$(sed -n 's/^version *= *"\(.*\)".*/\1/p' "$dir/plugin.toml" | head -1)"
-            "$tool" pack "$dir" --key "$key" --publisher openidea --out "$out/$id-$version.oiplugin"
+            publisher="${id%%.*}"
+            mkdir -p "$by/$publisher"
+            "$tool" pack "$dir" --key "$key" --publisher "$publisher" --out "$by/$publisher/$id-$version.oiplugin"
           done
-          "$tool" index "$out" --publisher openidea --name OpenIDEA --key "$key" \
-            --download-base "$base" --out "$out/plugins-index.json"
+          names="$(tap/scripts/openidea/extra-plugins.sh publishers | paste - - | cut -f2)"
+          for publisher_dir in "$by/openidea" "$by"/*; do
+            publisher="$(basename "$publisher_dir")"
+            [ "$publisher" != openidea ] || [ ! -f "$out/plugins-index.json" ] || continue
+            name="$(sed -n "s/^$publisher=//p" <<< "$names")"
+            [ -n "$name" ] || { echo "::error::plugin publisher $publisher is not in extra-plugins.txt"; exit 1; }
+            "$tool" index "$publisher_dir" --publisher "$publisher" --name "$name" --key "$key" \
+              --download-base "$base" --out "$out/plugins-index.json"
+            cp "$publisher_dir"/*.oiplugin "$out/"
+          done
           ls -la "$out"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: plugins-unsigned, path: plugins-unsigned/, if-no-files-found: error }
@@ -325,9 +373,11 @@ jobs:
           key="$RUNNER_TEMP/openidea.key"
           (umask 077 && printf '%s' "$SIGNING_KEY" > "$key")
           trap 'rm -f "$key"' EXIT
+          mapfile -t publishers < <(scripts/openidea/extra-plugins.sh publishers)
           python3 -I scripts/openidea/sign_plugins.py --in "$RUNNER_TEMP/unsigned" --out plugins-dist --key "$key" \
             --public "$(jq -r .openidea.plugin_key versions.json)" \
-            --download-base "https://github.com/$GITHUB_REPOSITORY/releases/download/openidea-v$VERSION"
+            --download-base "https://github.com/$GITHUB_REPOSITORY/releases/download/openidea-v$VERSION" \
+            "${publishers[@]}"
           python3 -I scripts/openidea/sign_plugins.py --selftest plugins-dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: plugins, path: plugins-dist/, if-no-files-found: error }
@@ -660,6 +710,7 @@ jobs:
       SERVERS: ${{ needs.check.outputs.servers }}
       FORCE: ${{ inputs.force }}
       VET: ${{ needs.vet.outputs.summary }}
+      EXTRAS: ${{ needs.check.outputs.extras }}
       APPROVAL: ${{ needs.vet.outputs.needs_approval }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -712,6 +763,13 @@ jobs:
               echo "- remote development: not built for this release (no \`openidea-server\`); the app never downloads upstream's"
             fi
             echo "- java-analyzer (l0ng-ai, unlicensed) removed: Java uses Eclipse JDT LS"
+            jq -r '.[] | "\(.repo) \(.commit) \(.publisher)"' <<< "$EXTRAS" | while read -r repo commit publisher; do
+              if compgen -G "dist/$publisher.*.oiplugin" >/dev/null; then
+                echo "- extra plugin [\`$repo\`](https://github.com/$repo/tree/$commit) at \`${commit:0:12}\`, vetted, built from source and signed with our key"
+              else
+                echo "- extra plugin \`$repo\`: **not in this release** (it didn't build against this SDK; see the build run)"
+              fi
+            done
             echo "- the helper jars upstream commits pre-built (embedded in the app and server), rebuilt from source:"
             echo
             cat helpers/report.md
@@ -742,7 +800,9 @@ jobs:
           git pull --rebase origin main
           scripts/openidea/render-cask.sh "$VERSION" "$SHA256" "$NOTARIZED" > Casks/openidea.rb
           jq --arg v "$VERSION" --arg t "$TAG" --arg s "$SHA" \
-            '.openidea.version = $v | .openidea.commits[$t] = $s | .openidea.vetted = $s' versions.json > v.tmp && mv v.tmp versions.json
+            --argjson e "$EXTRAS" \
+            '.openidea.version = $v | .openidea.commits[$t] = $s | .openidea.vetted = $s
+             | reduce $e[] as $x (.; .openidea.extra_plugins[$x.repo].vetted = $x.commit)' versions.json > v.tmp && mv v.tmp versions.json
           git add Casks/openidea.rb versions.json
           git commit -m "chore(openidea): release $VERSION from upstream ${SHA:0:12} [skip actions]"
           git push origin HEAD:main

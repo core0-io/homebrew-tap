@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Supply-chain checks on what upstream's lockfiles pull in, beyond the advisories OSV knows of.
 
-  vet_supply.py --repo <upstream> --head <sha> [--base <sha>] --config <dir> --out <dir>
+  vet_supply.py --repo <upstream> --head <sha> [--base <sha>] --config <dir> --out <dir> [--sdk-git <url>]
 
   - Sources: every package must come from crates.io or the npm registry with an integrity hash.
     A git dependency must be a fork listed in <config>/git-deps.txt.
   - Forks: each git dependency is compared with the project it forks. The fork's own commits
     are listed, written out as a diff and scanned with vet.py's rules. Any new fork revision
-    holds the release.
+    holds the release. With --sdk-git (an extra plugin), a git dependency on that repository is
+    allowed: the build replaces it with the SDK of the vetted upstream commit.
   - New packages: names that weren't in the lockfile before (diff mode).
   - Cooldown: an added or upgraded crate or npm package published less than COOLDOWN_DAYS before
     the vet holds the release. Most malicious versions are found and pulled within days.
@@ -145,7 +146,7 @@ def load_forks(path):
     return forks
 
 
-GIT_SOURCE = re.compile(r"^git\+(https://[^?#]+?)(?:\.git)?(?:\?[^#]*)?#([0-9a-f]{40})$")
+GIT_SOURCE = re.compile(r"^git\+(https://[^?#]+?)(?:\.git)?(?:\?[^#]*)?#([0-9a-f]{40}|[0-9a-f]{64})$")
 
 
 def review_fork(fork, rev, upstream, branch, config, out):
@@ -181,7 +182,9 @@ def main():
     ap.add_argument("--base")
     ap.add_argument("--config", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--sdk-git", help="a git source the build replaces with the vetted upstream SDK")
     a = ap.parse_args()
+    sdk_git = (a.sdk_git or "").rstrip("/").removesuffix(".git")
     a.out.mkdir(parents=True, exist_ok=True)
     known_forks = load_forks(a.config / "git-deps.txt")
 
@@ -205,7 +208,9 @@ def main():
                 src = p["source"]
                 if src and src != CRATES_IO:
                     m = GIT_SOURCE.match(src)
-                    if not m:
+                    if m and sdk_git and m.group(1).rstrip("/") == sdk_git:
+                        pass  # replaced at build time by the vetted upstream SDK
+                    elif not m:
                         add("dep-source", lock, f"{name} {version}", f"not from crates.io: {src}")
                     elif m.group(1).rstrip("/") not in known_forks:
                         add("dep-source", lock, f"{name} {version}", f"git dependency on an unlisted repository: {src}")

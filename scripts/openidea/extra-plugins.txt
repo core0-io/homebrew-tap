@@ -1,0 +1,4 @@
+# Plugins built alongside the official ones (extra-plugins.sh): vetted like upstream, built
+# against the vetted upstream SDK, and signed with our key as their publisher.
+# <owner/repo> <branch or tag> <publisher id> <publisher name>
+dekelpilli/open-elliptic master open-elliptic OpenElliptic

@@ -50,6 +50,23 @@ installs, so signing happens afterwards on a fresh runner that runs nothing buil
   [`scripts/apple/sign-app.sh`](../scripts/apple/sign-app.sh) re-signs it with our Developer ID and
   notarizes it, once the Apple secrets exist.
 
+## Extra plugins
+
+Besides the official plugins, each release builds the plugins listed in
+[`scripts/openidea/extra-plugins.txt`](../scripts/openidea/extra-plugins.txt) (now
+[dekelpilli/open-elliptic](https://github.com/dekelpilli/open-elliptic), a Clojure plugin). For each:
+- the check job resolves its branch to a commit, and the vet and the build both use that commit;
+- the vet runs the same checks as upstream on what changed since the commit last approved
+  (`versions.json` → `.openidea.extra_plugins`): the pattern scan, OSV and the supply-chain check.
+  Its first vet covers the whole plugin and always needs approval;
+- it's built against the SDK of the vetted upstream commit, whatever SDK version it pins;
+- it's signed with our key under its own publisher id (the prefix of its plugin id), in the
+  same isolated signing job.
+
+A plugin that doesn't build against a new upstream SDK is left out of that release with a
+warning, so the IDE update still ships. A new plugin commit ships with the next upstream release,
+or straight away with a `force` rebuild.
+
 ## Vetting the source
 
 Building from source proves the binary matches the upstream commit; the `vet` job checks what that

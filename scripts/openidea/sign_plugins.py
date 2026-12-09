@@ -2,16 +2,18 @@
 """Signs the official plugin packages with our key, in a job that runs nothing built from upstream.
 
   sign_plugins.py --in <dir> --out <dir> --key <seed-file> --public <base64> --download-base <url>
+                  --publisher openidea=OpenIDEA [--publisher <id>=<name> ...]
   sign_plugins.py --selftest <dir>      (checks the BLAKE3 digests of signed packages against their index)
 
 The build job packs each plugin and writes the index with a throwaway key, using upstream's
 openidea-plugin tool. This script then, for each package:
-  - reads plugin.toml for the id and version (only openidea.* plugins, named <id>-<version>.oiplugin);
+  - reads plugin.toml for the id and version: <publisher>.<name> for an allowed publisher (the
+    official plugins' openidea, and the publishers of extra-plugins.txt), in <id>-<version>.oiplugin;
   - recomputes the package digest from the package's own files (BLAKE3 over the sorted paths and
     contents, as ide-extension does), and requires the index to list exactly that digest;
   - signs "openidea-plugin/1\\n<id>\\n<version>\\n<digest>" with Ed25519 (openssl) and verifies it;
   - rewrites the package with our SIGNATURE.json.
-The index's publishers are replaced by ours. Every index entry must match a package one for one,
+The index's publishers are replaced by the allowed ones, all with our key. Every index entry must match a package one for one,
 and must download from our release.
 
 The digest is recomputed here, so the key never signs a digest the build job just asserts: only
@@ -29,7 +31,6 @@ import tomllib
 import zipfile
 from pathlib import Path
 
-PUBLISHER, PUBLISHER_NAME = "openidea", "OpenIDEA"
 SIGNATURE_FILE, MANIFEST_FILE = "SIGNATURE.json", "plugin.toml"
 # Added by `openidea-plugin pack` after the digest is taken; part of the digest only if the
 # manifest references them, so both sets are tried.
@@ -158,12 +159,16 @@ def sign_all(a):
         if len(entries) != len(index["plugins"]):
             raise SystemExit("index lists a plugin version twice")
         base = a.download_base.rstrip("/")
-        seen = set()
+        seen, used = set(), set()
         for path in sorted(src.glob("*.oiplugin")):
             files = read_package(path)
             pid, version = manifest_of(files)
-            if not re.fullmatch(r"openidea\.[a-z0-9][a-z0-9.-]*", pid) or not re.fullmatch(r"[0-9A-Za-z.+-]+", version):
+            m = re.fullmatch(r"([a-z0-9][a-z0-9-]*)\.[a-z0-9][a-z0-9.-]*", pid)
+            if not m or not re.fullmatch(r"[0-9A-Za-z.+-]+", version):
                 raise SystemExit(f"{path.name}: unexpected id or version {pid!r} {version!r}")
+            publisher = m.group(1)
+            if publisher not in a.publishers:
+                raise SystemExit(f"{path.name}: publisher {publisher!r} is not allowed")
             if path.name != f"{pid}-{version}.oiplugin":
                 raise SystemExit(f"{path.name}: should be named {pid}-{version}.oiplugin")
             entry = entries.get((pid, version))
@@ -171,7 +176,7 @@ def sign_all(a):
                 raise SystemExit(f"{path.name}: not in the index")
             if entry["digest"] not in set(candidates(files)):
                 raise SystemExit(f"{path.name}: the index's digest is not the package's")
-            if entry["download"] != f"{base}/{path.name}" or entry.get("publisher") != PUBLISHER:
+            if entry["download"] != f"{base}/{path.name}" or entry.get("publisher") != publisher:
                 raise SystemExit(f"{path.name}: index entry points elsewhere ({entry['download']}, {entry.get('publisher')})")
             message = f"openidea-plugin/1\n{pid}\n{version}\n{entry['digest']}".encode()
             msg = work / "msg"
@@ -180,19 +185,21 @@ def sign_all(a):
             sig_file = work / "sig"
             sig_file.write_bytes(sig)
             openssl("pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey", str(pub_der), "-rawin", "-in", str(msg), "-sigfile", str(sig_file))
-            signature = {"publisher": PUBLISHER, "key": pub, "signature": base64.b64encode(sig).decode()}
+            signature = {"publisher": publisher, "key": pub, "signature": base64.b64encode(sig).decode()}
             with zipfile.ZipFile(out / path.name, "w", zipfile.ZIP_DEFLATED) as z:
                 for name in sorted(files):
                     if name != SIGNATURE_FILE:
                         z.writestr(name, files[name])
                 z.writestr(SIGNATURE_FILE, json.dumps(signature, indent=2))
             seen.add((pid, version))
-            print(f"signed {pid} {version}")
+            used.add(publisher)
+            print(f"signed {pid} {version} as {publisher}")
         if seen != set(entries):
             raise SystemExit(f"index entries without a package: {sorted(set(entries) - seen)}")
-        index["publishers"] = [{"id": PUBLISHER, "name": PUBLISHER_NAME, "keys": [{"key": pub, "revoked": False}]}]
+        index["publishers"] = [{"id": p, "name": n, "keys": [{"key": pub, "revoked": False}]}
+                               for p, n in a.publishers.items() if p in used]
         (out / "plugins-index.json").write_text(json.dumps(index, indent=2, ensure_ascii=False) + "\n")
-        print(f"{len(seen)} plugins signed; index lists only {PUBLISHER} with key {pub}")
+        print(f"{len(seen)} plugins signed; index lists {', '.join(sorted(used))}, all with key {pub}")
     finally:
         der.unlink(missing_ok=True)
 
@@ -217,11 +224,13 @@ def main():
     ap.add_argument("--key")
     ap.add_argument("--public")
     ap.add_argument("--download-base")
+    ap.add_argument("--publisher", action="append", default=[], help="<id>=<display name>, allowed to publish")
     a = ap.parse_args()
+    a.publishers = dict(p.split("=", 1) for p in a.publisher)
     if a.selftest:
         return selftest(a.selftest)
-    if not all((a.input, a.out, a.key, a.public, a.download_base)):
-        ap.error("--in, --out, --key, --public and --download-base are required")
+    if not all((a.input, a.out, a.key, a.public, a.download_base, a.publishers)):
+        ap.error("--in, --out, --key, --public, --download-base and --publisher are required")
     sign_all(a)
     return 0
 
