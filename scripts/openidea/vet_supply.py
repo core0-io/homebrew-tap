@@ -14,8 +14,19 @@
     checked against Cargo.lock's checksum. Build scripts, proc macros, native links and prebuilt
     binaries are recorded. A crate that gains a build script or becomes a proc macro in an
     upgrade holds the release: that code runs on our runners during the build.
+  - Publishers: for every upgraded crate and npm package, who published the new version
+    (crates.io: the trusted-publishing repository or the account; npm: the account or trusted
+    publisher, and whether it has provenance). A version from a publisher that published none of
+    the previous PUBLISHER_HISTORY versions, or an npm version that lost the provenance its
+    predecessor had, holds the release: that is how stolen accounts and tokens show up.
+  - Contents: every upgraded crate and npm package is diffed against the version it replaces
+    (both downloaded and checked against the lockfiles' hashes) and the added lines scanned with
+    vet.py's rules. Obfuscation, credential access, persistence, TLS changes, new binaries,
+    build-time files and changed build scripts hold the release; hosts and process, network or
+    native use are listed only (the runtime egress check covers connections).
 
-The crates are read as data from memory and never unpacked or run. Writes <out>/supply.json
+Packages are read as data and never run: diffed packages are written to a scratch git repository
+that only git and vet.py read. Writes <out>/supply.json
 ({"findings": [...], "crates": [...], "forks": [...]}), <out>/supply.md, and per-fork diffs and
 vet output under <out>/forks/.
 """
@@ -31,6 +42,7 @@ import sys
 import tarfile
 import tempfile
 import tomllib
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -39,6 +51,128 @@ LOCKFILES = ["Cargo.lock", "pnpm-lock.yaml", "plugins/official/*/Cargo.lock",
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 EXEC_MAGIC = (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\x7fELF", b"MZ", b"\x00asm", b"!<arch>\n")
 VET = Path(__file__).with_name("vet.py")
+USER_AGENT = "homebrew-tap-vet (https://github.com/core0-io/homebrew-tap)"
+PUBLISHER_HISTORY = 20
+# vet.py rules that hold the release when they fire in a dependency's diff (others are listed).
+DEP_HOLD = {"tls", "secrets", "persistence", "obfuscation", "binary", "build-time"}
+MAX_PACKAGE = 256 << 20
+
+
+def get(url, accept="application/json"):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": accept})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return r.read()
+
+
+def get_json(url):
+    return json.loads(get(url))
+
+
+def crate_publisher_history(name):
+    """[(version, created_at, publisher)] of a crate, oldest first."""
+    out, page = [], f"?per_page=100&sort=date"
+    while page:
+        d = get_json(f"https://crates.io/api/v1/crates/{urllib.parse.quote(name, safe='')}/versions{page}")
+        for v in d["versions"]:
+            tp, by = v.get("trustpub_data"), v.get("published_by")
+            who = (f"trusted publishing from {tp.get('provider')}:{tp.get('repository')}" if tp
+                   else f"account {by['login']}" if by else None)
+            out.append((v["num"], v["created_at"], who, bool(tp)))
+        page = (d.get("meta") or {}).get("next_page")
+        if len(out) >= 400:
+            break
+    return sorted(out, key=lambda x: x[1])
+
+
+def npm_publisher_history(name):
+    """[(version, published, publisher, has_provenance)] of an npm package, oldest first."""
+    d = get_json(f"https://registry.npmjs.org/{urllib.parse.quote(name, safe='@')}")
+    out = []
+    for v, meta in d.get("versions", {}).items():
+        user = meta.get("_npmUser") or {}
+        tp = user.get("trustedPublisher")
+        who = (f"trusted publisher {tp.get('id', tp) if isinstance(tp, dict) else tp}" if tp
+               else f"account {user['name']}" if user.get("name") else None)
+        out.append((v, d.get("time", {}).get(v, ""), who, bool((meta.get("dist") or {}).get("attestations"))))
+    return sorted(out, key=lambda x: x[1])
+
+
+def publisher_concerns(history, version, previous):
+    """Why `version`'s publisher is unusual given the versions published before it."""
+    by_version = {h[0]: h for h in history}
+    new = by_version.get(version)
+    if not new:
+        return [f"{version} is not in the registry's version list"]
+    earlier = [h for h in history if h[1] < new[1]][-PUBLISHER_HISTORY:]
+    seen = {h[2] for h in earlier if h[2]}
+    out = []
+    if new[2] and seen and new[2] not in seen:
+        out.append(f"{version} was published by {new[2]}, who published none of the previous {len(earlier)} versions "
+                   f"(those were: {', '.join(sorted(seen))})")
+    old = by_version.get(previous)
+    if old and old[3] and not new[3]:
+        out.append(f"{version} has no provenance; {previous} had")
+    return out
+
+
+def package_files(data, ecosystem):
+    """A .crate or npm .tgz as {relative path: bytes}, top folder stripped; links and unsafe paths dropped."""
+    files, total = {}, 0
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+        for m in tar.getmembers():
+            if not m.isfile():
+                continue
+            parts = m.name.split("/")[1:]
+            if not parts or any(p in ("", ".", "..") for p in parts) or m.name.startswith("/"):
+                continue
+            rel = "/".join(parts)
+            if parts[0] == ".git" or parts[-1] in (".gitattributes", ".gitmodules"):
+                continue
+            total += m.size
+            if total > MAX_PACKAGE:
+                raise ValueError("package too large to diff")
+            files[rel] = tar.extractfile(m).read()
+    return files
+
+
+def diff_scan(old, new, config):
+    """vet.py's findings on what changed from `old` to `new` ({path: bytes}), and changed build scripts."""
+    tmp = Path(tempfile.mkdtemp(prefix="dep-"))
+    g = ["git", "-C", str(tmp), "-c", "core.hooksPath=/dev/null", "-c", "user.name=vet", "-c", "user.email=vet@localhost",
+         "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", "init", "-q", str(tmp)], check=True)
+    commits = []
+    for files in (old, new):
+        for f in tmp.iterdir():
+            if f.name != ".git":
+                subprocess.run(["rm", "-rf", str(f)], check=True)
+        for rel, data in files.items():
+            dest = tmp / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+        subprocess.run([*g, "add", "-A", "-f"], check=True, capture_output=True)
+        subprocess.run([*g, "commit", "-q", "--allow-empty", "-m", "v"], check=True, capture_output=True)
+        commits.append(subprocess.run([*g, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip())
+    out = tmp / "_vet"
+    subprocess.run([sys.executable, "-I", str(VET), "--repo", str(tmp), "--base", commits[0], "--head", commits[1],
+                    "--config", str(config), "--out", str(out)], check=True, stdout=subprocess.DEVNULL)
+    found = [f for f in json.loads((out / "findings.json").read_text())["findings"] if f["rule"] != "critical"]
+    changed_build = sorted(p for p in new if p.rsplit("/", 1)[-1] == "build.rs" and p in old and old[p] != new[p])
+    subprocess.run(["rm", "-rf", str(tmp)], check=True)
+    return found, changed_build
+
+
+def npm_tarball(name, version, integrity):
+    """An npm package's tarball from the registry, checked against the lockfile's integrity hash."""
+    algo, _, want = integrity.partition("-")
+    if algo not in ("sha512", "sha384", "sha256", "sha1"):
+        raise ValueError(f"unsupported integrity {integrity}")
+    short = name.rsplit("/", 1)[-1]
+    data = get(f"https://registry.npmjs.org/{name}/-/{short}-{version}.tgz", accept="application/octet-stream")
+    import base64
+    if base64.b64encode(hashlib.new(algo, data).digest()).decode() != want:
+        raise ValueError(f"{name}@{version}: download doesn't match the lockfile's integrity hash")
+    return data
 
 
 def git(repo, *args, check=True):
@@ -168,6 +302,8 @@ def main():
     known_forks = load_forks(a.config / "git-deps.txt")
 
     findings, crates, forks, versions_changed = [], {}, {}, 0
+    npm_upgrades = {}  # (name, version) -> {previous, integrity, old_integrity, lockfiles}
+    INTEGRITY = re.compile(r"integrity:\s*([A-Za-z0-9]+-[A-Za-z0-9+/=]+)")
 
     def add(rule, path, detail, text=""):
         findings.append({"rule": rule, "path": path, "line": 0, "detail": detail, "text": text})
@@ -177,9 +313,13 @@ def main():
         base = packages(a.repo, a.base, lock) if a.base else None
         before_names = {p["name"] for p in base} if base is not None else None
         before = {(p["name"], p.get("source")): p for p in base} if base is not None else {}
-        before_versions = {}
+        before_versions, before_integrity = {}, {}
         for p in base or []:
             before_versions.setdefault((p["name"], p.get("source")), set()).add(p["version"])
+            if p.get("resolution"):
+                m = INTEGRITY.search(p["resolution"])
+                if m:
+                    before_integrity[(p["name"], p["version"])] = m.group(1)
         for p in head:
             name, version = p["name"], p["version"]
             if lock.endswith("Cargo.lock"):
@@ -209,6 +349,14 @@ def main():
                                            "lockfiles": crates.get((name, version), {}).get("lockfiles", []) + [lock]}
             else:
                 versions_changed += 1
+                m = INTEGRITY.search(p.get("resolution") or "")
+                if lock.endswith("pnpm-lock.yaml") and m and old:
+                    prev = max(old, key=lambda v: [int(x) if x.isdigit() else 0 for x in re.split(r"[.+-]", v)])
+                    if (name, prev) in before_integrity:
+                        e = npm_upgrades.setdefault((name, version), {"previous": prev, "integrity": m.group(1),
+                                                                     "old_integrity": before_integrity[(name, prev)],
+                                                                     "lockfiles": []})
+                        e["lockfiles"].append(lock)
 
     # Download each added or upgraded crate, and its previous version, to compare build code.
     base_checksums = {}
@@ -218,12 +366,15 @@ def main():
                 for p in packages(a.repo, a.base, lock):
                     if p["source"] == CRATES_IO:
                         base_checksums[(p["name"], p["version"])] = p["checksum"]
+    upgrades = []  # (ecosystem, name, previous, version, lockfile, old bytes, new bytes)
     for c in crates.values():
         try:
-            c["facts"] = crate_facts(fetch_crate(c["name"], c["version"], c["checksum"]), c["name"], c["version"])
+            new_data = fetch_crate(c["name"], c["version"], c["checksum"])
+            c["facts"] = crate_facts(new_data, c["name"], c["version"])
             if c["previous"]:
-                prev = crate_facts(fetch_crate(c["name"], c["previous"], base_checksums[(c["name"], c["previous"])]),
-                                   c["name"], c["previous"])
+                old_data = fetch_crate(c["name"], c["previous"], base_checksums[(c["name"], c["previous"])])
+                upgrades.append(("crates.io", c["name"], c["previous"], c["version"], c["lockfiles"][0], old_data, new_data))
+                prev = crate_facts(old_data, c["name"], c["previous"])
                 for k, what in (("build_script", "gains a build script"), ("proc_macro", "becomes a proc macro")):
                     if c["facts"][k] and not prev[k]:
                         add("dep-build", c["lockfiles"][0], f"{c['name']} {c['previous']} → {c['version']}", what)
@@ -236,6 +387,38 @@ def main():
         except Exception as e:  # noqa: BLE001 - a crate we can't check holds the release
             c["error"] = str(e)
             add("dep-build", c["lockfiles"][0], f"{c['name']} {c['version']}", f"couldn't check: {e}")
+
+    for (name, version), e in sorted(npm_upgrades.items()):
+        try:
+            upgrades.append(("npm", name, e["previous"], version, e["lockfiles"][0],
+                             npm_tarball(name, e["previous"], e["old_integrity"]), npm_tarball(name, version, e["integrity"])))
+        except Exception as ex:  # noqa: BLE001 - a package we can't check holds the release
+            add("dep-diff", e["lockfiles"][0], f"{name} {e['previous']} → {version}", f"couldn't download to compare: {ex}")
+
+    # Publishers and contents of every upgrade.
+    histories, dep_listed = {}, []
+    for eco, name, previous, version, lock, old_data, new_data in upgrades:
+        what = f"{name} {previous} → {version}"
+        try:
+            if (eco, name) not in histories:
+                histories[(eco, name)] = crate_publisher_history(name) if eco == "crates.io" else npm_publisher_history(name)
+            for why in publisher_concerns(histories[(eco, name)], version, previous):
+                add("dep-publisher", lock, what, why)
+        except Exception as ex:  # noqa: BLE001
+            add("dep-publisher", lock, what, f"couldn't check the publisher ({eco}): {ex}")
+        try:
+            found, changed_build = diff_scan(package_files(old_data, eco), package_files(new_data, eco), a.config)
+        except Exception as ex:  # noqa: BLE001
+            add("dep-diff", lock, what, f"couldn't diff: {ex}")
+            continue
+        for path in changed_build:
+            add("dep-diff", lock, what, f"build script changed: {path}")
+        for f in found:
+            entry = {"package": what, "ecosystem": eco, **f}
+            if f["rule"] in DEP_HOLD:
+                add("dep-diff", lock, what, f"{f['rule']} in {f['path']}:{f['line']}: {f['detail']} | {f['text'][:120]}")
+            else:
+                dep_listed.append(entry)
 
     # Forks: every revision we haven't approved before (all of them for a baseline).
     base_fork_revs = set()
@@ -265,7 +448,8 @@ def main():
                 add("fork", f"{fork}/{f['path']}:{f['line']}", f"{f['rule']}: {f['detail']}", f["text"])
 
     crate_list = sorted(crates.values(), key=lambda c: c["name"])
-    (a.out / "supply.json").write_text(json.dumps({"findings": findings, "crates": crate_list, "forks": fork_reports}, indent=1))
+    (a.out / "supply.json").write_text(json.dumps({"findings": findings, "crates": crate_list, "forks": fork_reports,
+                                                   "upgrades": [u[:4] for u in upgrades], "listed": dep_listed}, indent=1))
 
     md = ["## Supply chain", ""]
     md.append(f"{len(findings)} findings; {len(crate_list)} crates added or upgraded; {versions_changed} other version changes; "
@@ -296,6 +480,16 @@ def main():
             md.append(f"| {c['name']} {c['version']} | {c['previous'] or 'new'} | {'yes' if f['build_script'] else ''} | "
                       f"{'yes' if f['proc_macro'] else ''} | {f['links'] or ''} | {len(f['binaries']) or ''} |")
         md.append("")
+    if upgrades:
+        md += [f"### Upgraded dependencies: {len(upgrades)} diffed, publishers checked", ""]
+        if dep_listed:
+            md += ["Listed, not holding the build (new hosts, process, network and native use in their changes):", "",
+                   "| Package | Rule | Where | Match |", "|---|---|---|---|"]
+            for f in dep_listed[:150]:
+                md.append(f"| {f['package']} | {f['rule']} | `{f['path']}:{f['line']}` | `{str(f['detail']).replace('|', '¦')[:80]}` |")
+            if len(dep_listed) > 150:
+                md.append(f"| … {len(dep_listed) - 150} more in supply.json | | | |")
+            md.append("")
     (a.out / "supply.md").write_text("\n".join(md) + "\n")
     print(md[2])
     return 0
