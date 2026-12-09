@@ -4,7 +4,8 @@
 # no code changes: a dependency whose fix is outside the version range upstream asks for stays.
 #
 #   lock-updates.sh <upstream-checkout> <deps.json> <out>
-#   (deps.json from vet-deps.sh; needs cargo, and pnpm for npm lockfiles)
+#   (deps.json from vet-deps.sh; needs cargo, and pnpm for npm lockfiles; EXCLUDE: space-separated
+#   package names to leave at upstream's version)
 #
 # Runs no dependency or upstream code: cargo and pnpm only resolve versions (pnpm with scripts
 # and the pnpmfile disabled). Writes <out>/lock-updates.patch (lockfiles only, possibly empty) and
@@ -26,6 +27,7 @@ while IFS=$'\t' read -r lock pkg; do
   [ -n "$lock" ] || continue
   dir="$(dirname "$up/$lock")"
   name="${pkg%@*}" version="${pkg##*@}"
+  case " ${EXCLUDE:-} " in *" $name "*) echo "skipping $name (excluded)" >> "$log"; continue ;; esac
   case "$lock" in
   *Cargo.lock)
     echo "cargo update -p $name@$version ($lock)" >> "$log"

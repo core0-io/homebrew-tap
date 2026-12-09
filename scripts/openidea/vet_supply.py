@@ -21,9 +21,10 @@
     predecessor had, holds the release: that is how stolen accounts and tokens show up.
   - Contents: every upgraded crate and npm package is diffed against the version it replaces
     (both downloaded and checked against the lockfiles' hashes) and the added lines scanned with
-    vet.py's rules. Obfuscation, credential access, persistence, TLS changes, new binaries,
-    build-time files and changed build scripts hold the release; hosts and process, network or
-    native use are listed only (the runtime egress check covers connections).
+    vet.py's rules. Obfuscation, credential access, persistence, TLS changes, new binaries and
+    build-time files hold the release; hosts and process, network or native use are listed only
+    (the runtime egress check covers connections). In a build script, which runs on our runners,
+    every rule holds; its diff is shown in the report.
 
 Packages are read as data and never run: diffed packages are written to a scratch git repository
 that only git and vet.py read. Writes <out>/supply.json
@@ -32,6 +33,7 @@ vet output under <out>/forks/.
 """
 
 import argparse
+import difflib
 import fnmatch
 import hashlib
 import io
@@ -157,7 +159,11 @@ def diff_scan(old, new, config):
     subprocess.run([sys.executable, "-I", str(VET), "--repo", str(tmp), "--base", commits[0], "--head", commits[1],
                     "--config", str(config), "--out", str(out)], check=True, stdout=subprocess.DEVNULL)
     found = [f for f in json.loads((out / "findings.json").read_text())["findings"] if f["rule"] != "critical"]
-    changed_build = sorted(p for p in new if p.rsplit("/", 1)[-1] == "build.rs" and p in old and old[p] != new[p])
+    changed_build = {}
+    for p in sorted(new):
+        if p.rsplit("/", 1)[-1] == "build.rs" and old.get(p) != new[p]:
+            a = old.get(p, b"").decode("utf-8", "replace").splitlines(True)
+            changed_build[p] = "".join(difflib.unified_diff(a, new[p].decode("utf-8", "replace").splitlines(True), f"a/{p}", f"b/{p}"))
     subprocess.run(["rm", "-rf", str(tmp)], check=True)
     return found, changed_build
 
@@ -396,7 +402,7 @@ def main():
             add("dep-diff", e["lockfiles"][0], f"{name} {e['previous']} → {version}", f"couldn't download to compare: {ex}")
 
     # Publishers and contents of every upgrade.
-    histories, dep_listed = {}, []
+    histories, dep_listed, build_diffs = {}, [], []
     for eco, name, previous, version, lock, old_data, new_data in upgrades:
         what = f"{name} {previous} → {version}"
         try:
@@ -411,11 +417,11 @@ def main():
         except Exception as ex:  # noqa: BLE001
             add("dep-diff", lock, what, f"couldn't diff: {ex}")
             continue
-        for path in changed_build:
-            add("dep-diff", lock, what, f"build script changed: {path}")
+        for path, d in changed_build.items():
+            build_diffs.append({"package": what, "path": path, "diff": d})
         for f in found:
             entry = {"package": what, "ecosystem": eco, **f}
-            if f["rule"] in DEP_HOLD:
+            if f["rule"] in DEP_HOLD or f["path"].rsplit("/", 1)[-1] == "build.rs":
                 add("dep-diff", lock, what, f"{f['rule']} in {f['path']}:{f['line']}: {f['detail']} | {f['text'][:120]}")
             else:
                 dep_listed.append(entry)
@@ -449,7 +455,8 @@ def main():
 
     crate_list = sorted(crates.values(), key=lambda c: c["name"])
     (a.out / "supply.json").write_text(json.dumps({"findings": findings, "crates": crate_list, "forks": fork_reports,
-                                                   "upgrades": [u[:4] for u in upgrades], "listed": dep_listed}, indent=1))
+                                                   "upgrades": [u[:4] for u in upgrades], "listed": dep_listed,
+                                                   "build_diffs": build_diffs}, indent=1))
 
     md = ["## Supply chain", ""]
     md.append(f"{len(findings)} findings; {len(crate_list)} crates added or upgraded; {versions_changed} other version changes; "
@@ -480,6 +487,14 @@ def main():
             md.append(f"| {c['name']} {c['version']} | {c['previous'] or 'new'} | {'yes' if f['build_script'] else ''} | "
                       f"{'yes' if f['proc_macro'] else ''} | {f['links'] or ''} | {len(f['binaries']) or ''} |")
         md.append("")
+    if build_diffs:
+        md += ["### Changed build scripts in upgrades", "",
+               "Every rule holds on their added lines; nothing flagged them unless listed above.", ""]
+        for b in build_diffs:
+            lines = b["diff"].splitlines()
+            md += [f"<details><summary>{b['package']}: <code>{b['path']}</code> ({len(lines)} diff lines)</summary>", "",
+                   "```diff", *lines[:200], "```" + (f"\n… {len(lines) - 200} more lines in supply.json" if len(lines) > 200 else ""),
+                   "", "</details>", ""]
     if upgrades:
         md += [f"### Upgraded dependencies: {len(upgrades)} diffed, publishers checked", ""]
         if dep_listed:

@@ -175,8 +175,8 @@ jobs:
           python3 -I scripts/openidea/vet_supply.py --repo "$RUNNER_TEMP/up" --head "$SHA" ${BASE:+--base "$BASE"} \
             --config scripts/openidea/vet --out vet
       # Dependency fixes: dependencies with a fixed advisory move to their newest compatible version,
-      # in the lockfiles only (lock-updates.sh). The fixes get the same checks as any upgrade; if
-      # any check flags them they're dropped, not held: the build then uses upstream's lockfiles.
+      # in the lockfiles only (vet-fixes.sh). The fixes get the same checks as any upgrade; one a
+      # check flags is left at upstream's version, not held, and the rest are kept.
       - id: toolchain
         run: scripts/openidea/toolchain.sh "$RUNNER_TEMP/up" >> "$GITHUB_OUTPUT"
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -186,28 +186,9 @@ jobs:
       - name: Dependency fixes
         run: |
           set -euo pipefail
-          up="$RUNNER_TEMP/up" fixes="$RUNNER_TEMP/lock-updates"
-          mkdir -p "$fixes"
-          scripts/openidea/lock-updates.sh "$up" vet/deps.json vet
-          if [ -s vet/lock-updates.patch ]; then
-            git -C "$up" -c user.name=vet -c user.email=vet@localhost -c commit.gpgsign=false commit -qam "dependency fixes"
-            fixed="$(git -C "$up" rev-parse HEAD)"
-            python3 -I scripts/openidea/vet_supply.py --repo "$up" --base "$SHA" --head "$fixed" \
-              --config scripts/openidea/vet --out vet/fixes
-            code=0
-            scripts/openidea/vet-deps.sh "$RUNNER_TEMP/osv-scanner" "$up" vet/fixes || code=$?
-            git -C "$up" -c advice.detachedHead=false checkout -q "$SHA"
-            flagged="$(jq '.findings | length' vet/fixes/supply.json)"
-            if [ "$flagged" != 0 ] || [ "$code" -ge 10 ]; then
-              echo "::warning::the dependency fixes were flagged ($flagged supply-chain findings, advisory check $code): dropped"
-              { echo; echo "**Dropped:** the checks flagged these fixes, so the build uses upstream's lockfiles."; echo
-                sed 's/^## /### /' vet/fixes/supply.md; } >> vet/lock-updates.md
-              : > vet/lock-updates.patch
-            else
-              { echo; echo "Advisories left after the fixes:"; echo; sed '1d' vet/fixes/deps.md; } >> vet/lock-updates.md
-            fi
-          fi
-          cp vet/lock-updates.patch vet/lock-updates.md "$fixes/"
+          scripts/openidea/vet-fixes.sh "$RUNNER_TEMP/up" "$RUNNER_TEMP/osv-scanner" vet
+          mkdir -p "$RUNNER_TEMP/lock-updates"
+          cp vet/lock-updates.patch vet/lock-updates.md "$RUNNER_TEMP/lock-updates/"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: lock-updates, path: "${{ runner.temp }}/lock-updates/", if-no-files-found: error }
       - name: Extra plugins
