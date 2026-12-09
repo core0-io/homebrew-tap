@@ -43,7 +43,7 @@ LOCKFILES = ["Cargo.lock", "pnpm-lock.yaml", "plugins/official/*/Cargo.lock",
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 EXEC_MAGIC = (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\x7fELF", b"MZ", b"\x00asm", b"!<arch>\n")
 VET = Path(__file__).with_name("vet.py")
-COOLDOWN_DAYS = 7
+COOLDOWN_DAYS = 2
 USER_AGENT = "homebrew-tap-vet (https://github.com/core0-io/homebrew-tap)"
 
 
