@@ -39,6 +39,17 @@ The public keys are in [`versions.json`](../versions.json) under `.openidea`. Th
 the repo secrets `OPENIDEA_PLUGIN_SIGNING_KEY` and `OPENIDEA_SERVER_SIGNING_KEY`, created once with
 [`scripts/openidea/setup-keys.sh`](../scripts/openidea/setup-keys.sh).
 
+No job that runs upstream code holds a secret. Compiling runs upstream build scripts and package
+installs, so signing happens afterwards on a fresh runner that runs nothing built from upstream:
+- **Plugins:** the build job packs and indexes them with a throwaway key.
+  [`sign_plugins.py`](../scripts/openidea/sign_plugins.py) recomputes each package's digest from its
+  own files, so it only signs content we publish, then signs with our key and replaces the index's
+  publisher.
+- **Servers:** `sign-servers` signs them with minisign.
+- **App:** the app is built with an ad-hoc signature.
+  [`scripts/apple/sign-app.sh`](../scripts/apple/sign-app.sh) re-signs it with our Developer ID and
+  notarizes it, once the Apple secrets exist.
+
 ## Vetting the source
 
 Building from source proves the binary matches the upstream commit; the `vet` job checks what that

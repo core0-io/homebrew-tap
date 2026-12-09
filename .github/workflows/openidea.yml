@@ -280,26 +280,17 @@ jobs:
             fi
           done
           cargo build --release --locked -p ide-host --bin openidea-plugin
-      - name: Pack, sign and index
-        env:
-          SIGNING_KEY: ${{ secrets.OPENIDEA_PLUGIN_SIGNING_KEY }}
+      - name: Pack and index (throwaway key)
         run: |
           set -euo pipefail
+          # Upstream's tool packs and indexes, signed with a key made here and thrown away. Our
+          # key never enters this job: it runs upstream code. sign-plugins re-signs with it.
           tool="$PWD/upstream/target/release/openidea-plugin"
-          key="$RUNNER_TEMP/openidea.key"
-          out="$PWD/plugins-dist"
+          key="$RUNNER_TEMP/throwaway.key"
+          out="$PWD/plugins-unsigned"
           base="https://github.com/$GITHUB_REPOSITORY/releases/download/openidea-v$VERSION"
           mkdir -p "$out"
-          (umask 077 && printf '%s' "$SIGNING_KEY" > "$key")
-          trap 'rm -f "$key"' EXIT
-
-          # The secret must be the key whose public half is pinned (and built into the app).
-          seed="$(base64 -d < "$key" | od -An -tx1 | tr -d ' \n')"
-          pub="$(printf '302e020100300506032b657004220420%s' "$seed" | xxd -r -p |
-            openssl pkey -inform DER -pubout -outform DER | tail -c 32 | base64)"
-          [ "$pub" = "$(jq -r .openidea.plugin_key tap/versions.json)" ] ||
-            { echo "::error::OPENIDEA_PLUGIN_SIGNING_KEY does not match versions.json .openidea.plugin_key"; exit 1; }
-
+          openssl genpkey -algorithm ed25519 -outform DER | tail -c 32 | base64 > "$key"
           for dir in upstream/plugins/official/*/; do
             id="$(sed -n 's/^id *= *"\(.*\)".*/\1/p' "$dir/plugin.toml" | head -1)"
             version="$(sed -n 's/^version *= *"\(.*\)".*/\1/p' "$dir/plugin.toml" | head -1)"
@@ -307,14 +298,37 @@ jobs:
           done
           "$tool" index "$out" --publisher openidea --name OpenIDEA --key "$key" \
             --download-base "$base" --out "$out/plugins-index.json"
-
-          # Only our publisher, only our key, only our release.
-          jq -e --arg k "$pub" '[.publishers[].id] == ["openidea"] and [.publishers[0].keys[].key] == [$k]' \
-            "$out/plugins-index.json" >/dev/null || { echo "::error::index lists other publishers or keys"; exit 1; }
-          if jq -r '.plugins[].download' "$out/plugins-index.json" | grep -v "^$base/"; then
-            echo "::error::index names another host"; exit 1
-          fi
           ls -la "$out"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: plugins-unsigned, path: plugins-unsigned/, if-no-files-found: error }
+
+  # Signs the plugins on a fresh runner that runs nothing built from upstream: the packages are
+  # read as data and the digest recomputed (sign_plugins.py, standard library and openssl only).
+  sign-plugins:
+    name: Sign plugins
+    needs: [check, plugins]
+    if: "!cancelled() && needs.plugins.result == 'success'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: "${{ github.event.repository.default_branch }}" }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: plugins-unsigned, path: "${{ runner.temp }}/unsigned" }
+      - name: Sign
+        env:
+          SIGNING_KEY: ${{ secrets.OPENIDEA_PLUGIN_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          key="$RUNNER_TEMP/openidea.key"
+          (umask 077 && printf '%s' "$SIGNING_KEY" > "$key")
+          trap 'rm -f "$key"' EXIT
+          python3 -I scripts/openidea/sign_plugins.py --in "$RUNNER_TEMP/unsigned" --out plugins-dist --key "$key" \
+            --public "$(jq -r .openidea.plugin_key versions.json)" \
+            --download-base "https://github.com/$GITHUB_REPOSITORY/releases/download/openidea-v$VERSION"
+          python3 -I scripts/openidea/sign_plugins.py --selftest plugins-dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: plugins, path: plugins-dist/, if-no-files-found: error }
 
@@ -481,7 +495,6 @@ jobs:
     timeout-minutes: 240
     outputs:
       sha256: ${{ steps.package.outputs.sha256 }}
-      notarized: ${{ steps.signing.outputs.apple }}
       rust: ${{ steps.toolchain.outputs.rust }}
     env:
       VERSION: ${{ needs.check.outputs.version }}
@@ -516,43 +529,9 @@ jobs:
         working-directory: upstream
         run: pnpm install --frozen-lockfile
 
-      # Developer ID signing and notarization once the Apple secrets exist, ad-hoc until then.
-      # The secrets go only into the build step.
-      - name: Signing configured
-        id: signing
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-        # Notarization by App Store Connect API key (preferred) or Apple ID + app-specific password.
-        run: echo "apple=$([ -n "$APPLE_CERTIFICATE" ] && { [ -n "$APPLE_API_KEY" ] || [ -n "$APPLE_ID" ]; } && echo true || echo false)" >> "$GITHUB_OUTPUT"
-      - name: Build (Developer ID)
-        if: steps.signing.outputs.apple == 'true'
-        working-directory: upstream
-        env:
-          OPENIDEA_BUILD: core0-${{ env.SHA }}
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-        run: |
-          if [ -n "$APPLE_API_KEY" ]; then
-            # Tauri notarizes with the API key when APPLE_API_KEY_PATH is set; Apple ID is then unused.
-            export APPLE_API_KEY_PATH="$RUNNER_TEMP/AuthKey_$APPLE_API_KEY.p8"
-            (umask 077 && printf '%s\n' "$APPLE_API_KEY_P8" > "$APPLE_API_KEY_PATH")
-            trap 'rm -f "$APPLE_API_KEY_PATH"' EXIT
-            unset APPLE_ID APPLE_PASSWORD
-          fi
-          # Our plugin key, built in: openidea.* plugins must carry its signature.
-          export OPENIDEA_OFFICIAL_PLUGIN_KEYS="$(jq -r .openidea.plugin_key ../tap/versions.json)"
-          pnpm tauri build --target "$TARGET" --bundles app
+      # Signed ad-hoc here: this job runs upstream code, so it holds no Apple secrets. sign-app
+      # re-signs with our Developer ID and notarizes once those secrets exist.
       - name: Build (ad-hoc)
-        if: steps.signing.outputs.apple != 'true'
         working-directory: upstream
         env:
           OPENIDEA_BUILD: core0-${{ env.SHA }}
@@ -563,13 +542,10 @@ jobs:
           pnpm tauri build --target "$TARGET" --bundles app
 
       - name: Verify app
-        env:
-          NOTARIZED: ${{ steps.signing.outputs.apple }}
         run: |
           set -euo pipefail
           bin="$APP/Contents/MacOS/openidea"
           codesign --verify --deep --strict --verbose=2 "$APP"
-          [ "$NOTARIZED" != true ] || { xcrun stapler validate "$APP"; spctl -a -vv -t exec "$APP"; }
           grep -qx arm64 <<< "$(lipo -archs "$bin")"
           # The patches and our keys are in the binary.
           ours="https://github.com/$GITHUB_REPOSITORY/releases/download"
@@ -603,13 +579,70 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: app, path: app-dist/, if-no-files-found: error }
 
+  # Developer ID signing and notarization, on a fresh runner that runs nothing built from
+  # upstream (scripts/apple/sign-app.sh). Until the Apple secrets exist the ad-hoc app passes through.
+  sign-app:
+    name: Sign app
+    needs: [check, app]
+    if: "!cancelled() && needs.app.result == 'success'"
+    runs-on: macos-latest
+    timeout-minutes: 90
+    outputs:
+      sha256: ${{ steps.out.outputs.sha256 }}
+      notarized: ${{ steps.signing.outputs.apple }}
+    env:
+      SHA: ${{ needs.check.outputs.sha }}
+      APP_SHA256: ${{ needs.app.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: tap, ref: "${{ github.event.repository.default_branch }}" }
+      # Only the entitlements, which the vet covers as a critical path.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: "${{ env.UPSTREAM }}"
+          ref: "${{ env.SHA }}"
+          path: upstream
+          persist-credentials: false
+          sparse-checkout: src-tauri/Entitlements.plist
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: app, path: app-dist }
+      - name: Signing configured
+        id: signing
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+        # Notarization by App Store Connect API key (preferred) or Apple ID + app-specific password.
+        run: |
+          set -euo pipefail
+          [ "$(shasum -a 256 app-dist/OpenIDEA_*.zip | cut -d' ' -f1)" = "$APP_SHA256" ] || { echo "::error::app changed in transit"; exit 1; }
+          echo "apple=$([ -n "$APPLE_CERTIFICATE" ] && { [ -n "$APPLE_API_KEY" ] || [ -n "$APPLE_ID" ]; } && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - name: Sign and notarize
+        if: steps.signing.outputs.apple == 'true'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+        run: tap/scripts/apple/sign-app.sh app-dist/OpenIDEA_*.zip upstream/src-tauri/Entitlements.plist
+      - id: out
+        run: echo "sha256=$(shasum -a 256 app-dist/OpenIDEA_*.zip | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: app-release, path: app-dist/, if-no-files-found: error }
+
   publish:
     name: Release and update cask
-    needs: [check, vet, java-helpers, plugins, sign-servers, app]
+    needs: [check, vet, java-helpers, sign-plugins, sign-servers, app, sign-app]
     # Servers are optional: sign-servers is skipped when they aren't built.
     if: >-
       always() && needs.check.outputs.build == 'true' &&
-      needs.java-helpers.result == 'success' && needs.plugins.result == 'success' && needs.app.result == 'success' &&
+      needs.java-helpers.result == 'success' && needs.sign-plugins.result == 'success' && needs.sign-app.result == 'success' &&
       (needs.sign-servers.result == 'success' || (needs.sign-servers.result == 'skipped' && needs.check.outputs.servers != 'true'))
     runs-on: ubuntu-latest
     permissions:
@@ -621,8 +654,8 @@ jobs:
       TAG: ${{ needs.check.outputs.tag }}
       VERSION: ${{ needs.check.outputs.version }}
       SHA: ${{ needs.check.outputs.sha }}
-      SHA256: ${{ needs.app.outputs.sha256 }}
-      NOTARIZED: ${{ needs.app.outputs.notarized }}
+      SHA256: ${{ needs.sign-app.outputs.sha256 }}
+      NOTARIZED: ${{ needs.sign-app.outputs.notarized }}
       RUST: ${{ needs.app.outputs.rust }}
       SERVERS: ${{ needs.check.outputs.servers }}
       FORCE: ${{ inputs.force }}
@@ -631,7 +664,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: { name: app, path: dist }
+        with: { name: app-release, path: dist }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: plugins, path: dist }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
