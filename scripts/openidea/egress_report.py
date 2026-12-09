@@ -24,7 +24,9 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-PROC = re.compile(r"\((?:proc|eproc) ([^:,()]+):(\d+)")
+PROC = re.compile(r"\(proc ([^:,()]+):(\d+)")
+EPROC = re.compile(r"\beproc ([^:,()]+):(\d+)")
+FLAGS = re.compile(r"Flags \[([^\]]*)\]")
 # 12:00:00.000000 (proc ...) IP 10.0.0.2.51234 > 1.2.3.4.443: Flags [S], ...
 FLOW = re.compile(r"\bIP6? (\S+)\.(\d+) > (\S+)\.(\d+): (.*)$")
 QUERY = re.compile(r"^(\d+)\+?\s+(?:\[[^\]]*\]\s+)?(A|AAAA|HTTPS|SVCB|CNAME)\? (\S+?)\.? ")
@@ -79,23 +81,33 @@ def main():
     cname = defaultdict(set)  # target -> aliases
     conns = defaultdict(lambda: {"ports": set(), "procs": set(), "packets": 0})
     app_dns = set()  # names the app looked up itself, bypassing mDNSResponder
+    looked_up = set()  # names the system resolver looked up for the app
 
     for line in Path(a.tcpdump).read_text(errors="replace").splitlines():
-        procs = PROC.findall(line)
         flow = FLOW.search(line)
         if not flow:
             continue
         src, sport, dst, dport, rest = flow.groups()
-        # The kernel truncates process names to 15 characters (com.apple.WebKi…).
-        ours = any(pid in ours_pids or any(name.strip() == n or name.strip().startswith(n) or
-                                           (len(name.strip()) >= 15 and n.startswith(name.strip())) for n in ours_names)
-                   for name, pid in procs)
+        # pktap names the process that sent the packet (proc) and the one it was sent for (eproc:
+        # mDNSResponder resolves on an app's behalf). The kernel truncates names to 15 characters.
+        def is_ours(m):
+            if not m:
+                return False
+            name, pid = m.group(1).strip(), m.group(2)
+            return pid in ours_pids or any(name == n or name.startswith(n) or (len(name) >= 15 and n.startswith(name))
+                                           for n in ours_names)
+        proc_m, eproc_m = PROC.search(line), EPROC.search(line)
+        sender_ours, for_ours = is_ours(proc_m), is_ours(eproc_m)
+        ours = sender_ours or for_ours
+        procs = [(m.group(1), m.group(2)) for m in (proc_m, eproc_m) if m]
         if sport == "53" or dport == "53":
             q = QUERY.match(rest)
             if q:
                 queries[q.group(1)] = q.group(3)
-                if ours:
+                if sender_ours:
                     app_dns.add(q.group(3))
+                elif for_ours:
+                    looked_up.add(q.group(3))
             ans = ANSWER.match(rest)
             if ans and sport == "53":
                 asked = queries.get(ans.group(1))
@@ -112,8 +124,10 @@ def main():
         dst_ip = ip_of(dst)
         if dst_ip is None or dst_ip.is_loopback:
             continue
-        tcp = "Flags [" in rest
-        if (tcp and "Flags [S]," in rest) or (not tcp and str(ip_of(src)) in local and str(dst_ip) not in local):
+        flags = FLAGS.search(rest)
+        # A connection opens with SYN and no ACK ("." in tcpdump's flags; ECN adds E and W).
+        opening = flags and "S" in flags.group(1) and "." not in flags.group(1)
+        if (opening and str(ip_of(src)) in local) or (not flags and str(ip_of(src)) in local and str(dst_ip) not in local):
             c = conns[str(dst_ip)]
             c["ports"].add(int(dport))
             c["procs"].update(f"{n.strip()}:{p}" for n, p in procs)
@@ -134,6 +148,11 @@ def main():
         ok = any(allowed(h, allow) for h in hosts)
         results.append({"ip": ip, "names": hosts, "ports": sorted(c["ports"]), "processes": sorted(c["procs"]),
                         "allowed": ok, "why": "allowlisted" if ok else ("not on the allowlist" if hosts else "no DNS name (hardcoded address?)")})
+    connected = {h for r in results for h in r["names"]}
+    for n in sorted(looked_up - connected):
+        ok = allowed(n, allow)
+        results.append({"ip": "", "names": [n], "ports": [], "processes": [], "allowed": ok,
+                        "why": "looked up (no connection seen)" if ok else "looked up, not on the allowlist"})
     for n in sorted(app_dns):
         results.append({"ip": "", "names": [n], "ports": [53], "processes": [], "allowed": False,
                         "why": "the app sent its own DNS query, bypassing the system resolver"})

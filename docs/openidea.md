@@ -97,6 +97,21 @@ build provenance (this workflow, on `main`, GitHub-hosted runners)
 ([`reuse-java-helpers.sh`](../scripts/openidea/reuse-java-helpers.sh)). `force` rebuilds them all.
 Plugins are always compiled: they build against upstream's `sdk/`, which changes every release.
 
+## Runtime egress
+
+Before publishing, the `egress` job runs the app for two minutes on a macOS runner with an empty
+profile ([`egress-check.sh`](../scripts/openidea/egress-check.sh)). It captures traffic with
+`tcpdump` on `pktap`, which tags each packet with the process that sent it and the one a DNS
+lookup was made for. Any connection or lookup by the app, its child processes or WebKit's
+networking process to a host not in
+[`runtime-egress-allowlist.txt`](../scripts/openidea/vet/runtime-egress-allowlist.txt) fails the
+build, as does a connection to an address no DNS answer explains. A first launch of 0.1.58 reaches
+only `github.com` and `release-assets.githubusercontent.com` (our plugin index). The
+[`openidea-egress`](../.github/workflows/openidea-egress.yml) workflow re-checks a published release.
+
+The check sees hosts, not what's sent (TLS isn't inspected), and only what a first launch does
+in two minutes. Code paths behind user actions or timers can still reach other hosts.
+
 ## Not covered
 
 - **Language servers and tools** that the IDE offers to install come from each project's own official
