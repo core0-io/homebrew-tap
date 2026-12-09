@@ -2,10 +2,11 @@
 # Plugins we build alongside the official ones, from repositories listed in extra-plugins.txt:
 #   <owner/repo> <branch or tag> <publisher id> <publisher name>
 # Each is vetted like upstream (pattern scan, OSV, supply chain) from the commit last approved
-# (versions.json .openidea.extra_plugins["<owner/repo>"].vetted) to the one resolved for this run,
+# (versions.json .openidea.extra_plugins["<owner/repo>"].vetted, from $VERSIONS when set) to the one
+# resolved for this run,
 # built against the SDK of the vetted upstream commit, and signed with our key as its publisher.
 #
-#   extra-plugins.sh resolve                    JSON list: repo, ref, commit, publisher, name, dir
+#   extra-plugins.sh resolve                    JSON list: repo, ref, commit, vetted, publisher, name, dir
 #   extra-plugins.sh vet <extras-json> <osv-scanner> <out>
 #       writes <out>/extra/<dir>/… and <out>/extra.md; prints "<holding> <deps-code>"
 #   extra-plugins.sh fetch <extras-json> <upstream-dir>
@@ -15,7 +16,7 @@ set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 list="$here/extra-plugins.txt"
-versions="$here/../../versions.json"
+versions="${VERSIONS:-$here/../../versions.json}"
 UPSTREAM_GIT="https://github.com/${UPSTREAM:-l0ng-ai/openidea}"
 
 entries() { grep -v '^\s*#' "$list" | awk 'NF >= 4'; }
@@ -27,8 +28,10 @@ resolve)
   entries | while read -r repo ref publisher name; do
     commit="$(git ls-remote "https://github.com/$repo.git" "refs/heads/$ref" "refs/tags/$ref^{}" "refs/tags/$ref" | head -1 | cut -f1)"
     [ -n "$commit" ] || { echo "$repo: no $ref" >&2; exit 1; }
-    jq -cn --arg repo "$repo" --arg ref "$ref" --arg commit "$commit" --arg publisher "$publisher" --arg name "$name" \
-      '{repo: $repo, ref: $ref, commit: $commit, publisher: $publisher, name: $name, dir: ($repo | split("/")[1])}'
+    vetted="$(jq -r --arg r "$repo" '.openidea.extra_plugins[$r].vetted // ""' "$versions")"
+    jq -cn --arg repo "$repo" --arg ref "$ref" --arg commit "$commit" --arg vetted "$vetted" --arg publisher "$publisher" \
+      --arg name "$name" '{repo: $repo, ref: $ref, commit: $commit, vetted: $vetted, publisher: $publisher, name: $name,
+        dir: ($repo | split("/")[1])}'
   done | jq -sc .
   ;;
 
@@ -38,7 +41,7 @@ vet)
   echo "## Extra plugins" > "$out/extra.md"
   while read -r e; do
     repo="$(jq -r .repo <<< "$e")" commit="$(jq -r .commit <<< "$e")" dir="$(jq -r .dir <<< "$e")"
-    base="$(jq -r --arg r "$repo" '.openidea.extra_plugins[$r].vetted // ""' "$versions")"
+    base="$(jq -r .vetted <<< "$e")"
     src="$(mktemp -d)" o="$out/extra/$dir"
     mkdir -p "$o"
     init_for "$src" "$commit"

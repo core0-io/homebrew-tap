@@ -60,6 +60,7 @@ jobs:
       sha: ${{ steps.check.outputs.sha }}
       servers: ${{ steps.check.outputs.servers }}
       extras: ${{ steps.check.outputs.extras }}
+      previous: ${{ steps.check.outputs.previous }}
     env:
       GH_TOKEN: ${{ github.token }}
       INPUT_TAG: ${{ inputs.tag }}
@@ -69,18 +70,23 @@ jobs:
       # (patch.sh still points its download at our releases, never upstream's).
       BUILD_SERVERS: ${{ inputs.build_servers || vars.OPENIDEA_BUILD_SERVERS == 'true' }}
     steps:
-      # The latest main, not the commit that triggered this run: a run queued behind another
-      # must see what that one released.
+      # Scripts come from this run's commit, like every job's. The state (versions.json) comes
+      # from the latest main: a run queued behind another must see what that one released. Later
+      # jobs get what they need of it from this job's outputs.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { ref: "${{ github.event.repository.default_branch }}" }
       - id: check
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
+          git fetch -q --depth 1 origin "$DEFAULT_BRANCH"
+          export VERSIONS="$RUNNER_TEMP/versions.json"
+          git show FETCH_HEAD:versions.json > "$VERSIONS"
           for k in plugin_key server_pubkey; do
-            [ -n "$(jq -r ".openidea.$k // \"\"" versions.json)" ] || { echo "::error::versions.json has no .openidea.$k: run scripts/openidea/setup-keys.sh"; exit 1; }
+            [ -n "$(jq -r ".openidea.$k // \"\"" "$VERSIONS")" ] || { echo "::error::versions.json has no .openidea.$k: run scripts/openidea/setup-keys.sh"; exit 1; }
           done
           # The app verifies servers with minisign-verify, which reads only classic Ed25519 keys.
-          alg="$(jq -r .openidea.server_pubkey versions.json | base64 -d | sed -n 2p | base64 -d | head -c 2)"
+          alg="$(jq -r .openidea.server_pubkey "$VERSIONS" | base64 -d | sed -n 2p | base64 -d | head -c 2)"
           if [ "$alg" != Ed ] && [ "$BUILD_SERVERS" = true ]; then
             echo "::error::versions.json .openidea.server_pubkey is not a classic Ed25519 minisign key: run scripts/openidea/setup-keys.sh server"
             exit 1
@@ -94,7 +100,7 @@ jobs:
           [ -n "$sha" ] || { echo "::error::tag $tag not found upstream"; exit 1; }
 
           # A tag we built before must still point where it did: a moved tag is a red flag.
-          known="$(jq -r --arg t "$tag" '.openidea.commits[$t] // ""' versions.json)"
+          known="$(jq -r --arg t "$tag" '.openidea.commits[$t] // ""' "$VERSIONS")"
           if [ -n "$known" ] && [ "$known" != "$sha" ]; then
             echo "::error::upstream tag $tag moved: we built $known, it now points at $sha"
             exit 1
@@ -111,7 +117,9 @@ jobs:
             echo "build=$build"
             echo "vet=$vet"
             # The last upstream commit a person approved; empty until the first vet_only run.
-            echo "base=$(jq -r '.openidea.vetted // ""' versions.json)"
+            echo "base=$(jq -r '.openidea.vetted // ""' "$VERSIONS")"
+            # The release we last published (java-helpers reuses its unchanged jars).
+            echo "previous=$(jq -r '.openidea.version // ""' "$VERSIONS")"
             echo "tag=$tag"
             echo "version=${tag#v}"
             echo "sha=$sha"
@@ -136,7 +144,6 @@ jobs:
       BASE: ${{ needs.check.outputs.base }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { ref: "${{ github.event.repository.default_branch }}" }
       - name: Fetch upstream
         run: |
           set -euo pipefail
@@ -362,7 +369,6 @@ jobs:
       VERSION: ${{ needs.check.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { ref: "${{ github.event.repository.default_branch }}" }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: plugins-unsigned, path: "${{ runner.temp }}/unsigned" }
       - name: Sign
@@ -402,10 +408,11 @@ jobs:
       SHA: ${{ needs.check.outputs.sha }}
       VERSION: ${{ needs.check.outputs.version }}
       FORCE: ${{ inputs.force }}
+      PREVIOUS: ${{ needs.check.outputs.previous }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { path: tap, ref: "${{ github.event.repository.default_branch }}" }
+        with: { path: tap }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { repository: "${{ env.UPSTREAM }}", ref: "${{ env.SHA }}", path: upstream, persist-credentials: false }
       - run: '[ "$(git -C upstream rev-parse HEAD)" = "$SHA" ]'
@@ -415,7 +422,7 @@ jobs:
       - name: Reuse unchanged jars
         run: |
           set -euo pipefail
-          prev="$(jq -r '.openidea.version // ""' tap/versions.json)"
+          prev="$PREVIOUS"
           if [ "$FORCE" = true ] || [ -z "$prev" ]; then
             echo "building every jar (force, or no previous release)"
             release=none
@@ -645,7 +652,7 @@ jobs:
       APP_SHA256: ${{ needs.app.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { path: tap, ref: "${{ github.event.repository.default_branch }}" }
+        with: { path: tap }
       # Only the entitlements, which the vet covers as a critical path.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
