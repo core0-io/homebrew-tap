@@ -171,12 +171,13 @@ jobs:
         run: |
           set -euo pipefail
           mode="$(jq -r .mode vet/findings.json)"
-          n="$(jq '.findings | length' vet/findings.json)"
+          n="$(jq '.holding' vet/findings.json)"
+          listed="$(jq '[.findings[] | select(.holds | not)] | length' vet/findings.json)"
           supply="$(jq '.findings | length' vet/supply.json)"
           cat vet/supply.md vet/deps.md vet/report.md > vet/summary.md
           # The job summary has a 1 MiB limit; the full report is in the vet-report artifact.
           head -c 1000000 vet/summary.md >> "$GITHUB_STEP_SUMMARY"
-          summary="$mode review: $n scanner findings, $supply supply-chain findings, advisories $( case "$DEPS" in 0) echo passed;; 10) echo "needs approval";; 20) echo "found a malicious package";; esac)"
+          summary="$mode review: $n scanner findings (plus $listed listed only), $supply supply-chain findings, advisories $( case "$DEPS" in 0) echo passed;; 10) echo "needs approval";; 20) echo "found a malicious package";; esac)"
           echo "summary=$summary" >> "$GITHUB_OUTPUT"
           echo "$summary"
           if [ "$DEPS" = 20 ]; then

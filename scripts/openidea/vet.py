@@ -11,21 +11,26 @@ baseline.
 Writes <out>/findings.json and <out>/report.md. Reads upstream only as data: nothing from the
 checkout is run, and git runs with external diff drivers and textconv disabled.
 
-Rules (each finding needs a person's approval before anything is built):
+Rules (a finding under a rule marked * is listed in the report but doesn't hold the build; any
+other finding needs a person's approval before anything is built):
   egress        a URL host not in egress-allowlist.txt
   tls           certificate or hostname checking turned off
   secrets       reads SSH keys, keychains, browser data, cloud or token env vars
   persistence   launch agents, cron, shell profiles, login items
   obfuscation   long encoded literals, byte-array strings, eval / new Function
-  process       starts other programs
-  network       opens sockets or HTTP clients directly
-  native        unsafe, FFI, dynamic loading, inline assembly
+  process *     starts other programs
+  network *     opens sockets or HTTP clients directly
+  native *      unsafe, FFI, dynamic loading, inline assembly
   embed         include_bytes! (embeds files in the binary)
   build-time    build.rs, proc-macro crates, package install scripts, cargo/pnpm config,
                 git or out-of-tree dependencies
   binary        executable binaries (Mach-O, ELF, PE, wasm, jar/class) added or changed
   critical      a change under critical-paths.txt (signature checks, sandbox, updaters, SSH, ...)
 In full mode process/network/native/embed/build-time are counted per crate, not listed.
+An IDE adds these * patterns by the hundred each release; holding on them would bury the few
+findings that matter. Network behaviour is checked when the built app runs instead.
+
+The report shows the diff of every changed critical path, so it can be reviewed in place.
 """
 
 import argparse
@@ -68,6 +73,8 @@ RULES = {
     "embed": R(r"include_bytes!"),
 }
 INVENTORY = {"process", "network", "native", "embed", "build-time"}
+LISTED_ONLY = {"process", "network", "native"}  # reported, but don't hold the build
+CRITICAL_DIFF_LINES = 400  # per file, in the report
 URL = re.compile(r"\b(?:https?|wss?|ftp)://([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+)")
 
 
@@ -238,7 +245,8 @@ def main():
         if a.base is None and rule in INVENTORY:
             inventory[rule][crate_of(path)] += 1
         else:
-            findings.append({"rule": rule, "path": path, "line": line, "detail": detail, "text": text.strip()[:240]})
+            findings.append({"rule": rule, "path": path, "line": line, "detail": detail, "text": text.strip()[:240],
+                             "holds": rule not in LISTED_ONLY})
 
     def check_binary(path, sha):
         if any(fnmatch.fnmatch(path, g) for g in rebuilt) or SKIP.search(path):
@@ -305,28 +313,44 @@ def main():
 
     (a.out / "findings.json").write_text(json.dumps(
         {"mode": "diff" if a.base else "full", "base": a.base, "head": a.head, "findings": findings,
+         "holding": sum(f["holds"] for f in findings),
          "inventory": {k: dict(v) for k, v in inventory.items()}}, indent=1))
 
     by_rule = defaultdict(list)
     for f in findings:
         by_rule[f["rule"]].append(f)
+    holding = sum(f["holds"] for f in findings)
     out = [f"## Vet: {mode}", ""]
     if not findings and not inventory:
         out.append("No findings.")
     if by_rule:
-        out += ["| Rule | Findings |", "|---|---|"] + [f"| {r} | {len(v)} |" for r, v in sorted(by_rule.items())] + [""]
-    order = ["egress", "tls", "secrets", "persistence", "obfuscation", "binary", "critical", "build-time", "process", "network", "native", "embed"]
+        out += [f"{holding} findings hold the build; {len(findings) - holding} are listed only.", "",
+                "| Rule | Findings | Holds the build |", "|---|---|---|"]
+        out += [f"| {r} | {len(v)} | {'no' if r in LISTED_ONLY else 'yes'} |" for r, v in sorted(by_rule.items())] + [""]
+    order = ["egress", "tls", "secrets", "persistence", "obfuscation", "binary", "critical", "build-time", "embed", "process", "network", "native"]
     for rule in order:
         items = by_rule.get(rule, [])
         if not items:
             continue
-        out += [f"### {rule} ({len(items)})", "", "| Where | Match | Line |", "|---|---|---|"]
+        out += [f"### {rule} ({len(items)}{', listed only' if rule in LISTED_ONLY else ''})", "", "| Where | Match | Line |", "|---|---|---|"]
         for f in items[:150]:
             where = f"`{f['path']}:{f['line']}`" if f["line"] else f"`{f['path']}`"
             out.append(f"| {where} | `{str(f['detail']).replace('|', '¦')}` | `{f['text'][:120].replace('|', '¦').replace('`', '´')}` |")
         if len(items) > 150:
             out.append(f"| … {len(items) - 150} more in findings.json | | |")
         out.append("")
+    crit = [f for f in by_rule.get("critical", []) if f["detail"] != "deleted"]
+    if a.base and crit:
+        out += ["### Critical-path diffs", ""]
+        for f in crit:
+            d = git(a.repo, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", a.base, a.head, "--", f["path"]).splitlines()
+            shown = d[:CRITICAL_DIFF_LINES]
+            more = f"\n… {len(d) - len(shown)} more lines in the artifact's critical/ folder" if len(d) > len(shown) else ""
+            fence = "````" if any(l.lstrip("+- ").startswith("```") for l in shown) else "```"
+            out += [f"<details><summary><code>{f['path']}</code> ({f['detail']}, {len(d)} diff lines)</summary>", "",
+                    fence + "diff", *shown, fence + more, "", "</details>", ""]
+            (a.out / "critical").mkdir(exist_ok=True)
+            (a.out / "critical" / (f["path"].replace("/", "__") + ".diff")).write_text("\n".join(d) + "\n")
     if inventory:
         out += ["### Inventory (counted, not listed)", "", "| Area | " + " | ".join(sorted(inventory)) + " |",
                 "|---|" + "---|" * len(inventory)]
