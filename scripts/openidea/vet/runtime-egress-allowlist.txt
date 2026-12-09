@@ -1,0 +1,5 @@
+# Hosts the running app may connect to (egress-check.sh): exact names, or *.domain for the
+# domain and its subdomains. Kept short on purpose: anything else fails the build.
+# Our release: the plugin index and plugin downloads (and servers, when built).
+github.com
+*.githubusercontent.com

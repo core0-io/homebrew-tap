@@ -1,0 +1,43 @@
+name: OpenIDEA egress
+
+# Runs a published OpenIDEA release on a macOS runner and reports every host it connects to
+# (scripts/openidea/egress-check.sh). The build runs the same check before it publishes; this
+# re-checks a release, or one with a longer run time.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (default: versions.json .openidea.version)"
+        required: false
+      seconds:
+        description: "How long to run the app"
+        default: "120"
+
+permissions:
+  contents: read
+
+jobs:
+  egress:
+    name: Runtime egress
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ inputs.version }}
+      SECONDS_TO_RUN: ${{ inputs.seconds }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download and verify
+        run: |
+          set -euo pipefail
+          v="${VERSION:-$(jq -r .openidea.version versions.json)}"
+          gh release download "openidea-v$v" -R "$GITHUB_REPOSITORY" -p "OpenIDEA_${v}_aarch64.app.zip" -D app
+          gh attestation verify app/*.zip --repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/openidea.yml"
+      - name: Run and record
+        run: scripts/openidea/egress-check.sh app/OpenIDEA_*.zip egress "$SECONDS_TO_RUN"
+      - if: always()
+        run: '[ ! -f egress/egress.md ] || cat egress/egress.md >> "$GITHUB_STEP_SUMMARY"'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: egress, path: egress/ }
