@@ -6,6 +6,11 @@
     },
     "plugin_key": "8FnCFOrkTIt2zhum56GQ5mZ8lXM5lDWUDIHRMyYaOd8=",
     "server_pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduMiBwdWJsaWMga2V5IENCNENCM0RCNEU0RDgwRjQKVTB6MGdFMU8yN05NeXd5VWIvbXl2YXY5RnkzUVUrUjV0czkzbkNEY3EzczFScXJIQWNjNTRmVWoK",
-    "vetted": "df1af844087375e459b6cfb366c10e3e76ee990c"
+    "vetted": "df1af844087375e459b6cfb366c10e3e76ee990c",
+    "extra_plugins": {
+      "dekelpilli/open-elliptic": {
+        "vetted": "c318d7610ead867525cfeca05011074d802bc6f9e54e17603016106b9bbfe9a9"
+      }
+    }
   }
 }
