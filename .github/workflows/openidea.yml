@@ -760,6 +760,7 @@ jobs:
       contents: write
       id-token: write
       attestations: write
+      actions: write
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ needs.check.outputs.tag }}
@@ -876,3 +877,10 @@ jobs:
           git add Casks/openidea.rb versions.json
           git commit -m "chore(openidea): release $VERSION from upstream ${SHA:0:12} [skip actions]"
           git push origin HEAD:main
+      # Everything built is now in the release; the reports stay with the run (the notes link vet-report).
+      - name: Delete build artifacts
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.name != "vet-report" and .name != "egress") | .id' |
+            while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"; done
