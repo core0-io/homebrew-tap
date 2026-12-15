@@ -88,9 +88,10 @@ commit does before anything is built. It never runs upstream code.
 
 | Check | What it looks at | Holds the build |
 |---|---|---|
-| Pattern scan ([`vet.py`](../scripts/openidea/vet.py)) | every line added since the last approved commit: hosts not in the [egress allowlist](../scripts/openidea/vet/egress-allowlist.txt), TLS/SSH checks turned off, reads of SSH keys, keychains or tokens, persistence, obfuscation, new process/socket/unsafe/FFI use, build scripts, executable binaries, and any change to a [critical path](../scripts/openidea/vet/critical-paths.txt) (signature checks, plugin sandbox, downloads, updaters, SSH, the app's permissions) | any finding except new process, native/`unsafe` and network use, which an IDE adds by the hundred each release: those are listed only. The summary shows the diff of every changed critical path |
+| Pattern scan ([`vet.py`](../scripts/openidea/vet.py)) | every line added since the last approved commit: hosts not in the [egress allowlist](../scripts/openidea/vet/egress-allowlist.txt), TLS/SSH checks turned off, reads of SSH keys, keychains or tokens, persistence, obfuscation, new process/socket/unsafe/FFI use, build scripts, executable binaries, and any change to a [critical path](../scripts/openidea/vet/critical-paths.txt) (signature checks, plugin sandbox, downloads, updaters, SSH, the app's permissions) | any finding except new process, native/`unsafe` and network use, which an IDE adds by the hundred each release: those are listed only, as are hosts and obfuscation in test-only files (`tests.rs`, test vectors) and anything in a front-end module imported only under `import.meta.env.DEV`. A hard-coded public IP address always holds, with who holds it and where (RDAP). The summary shows the diff of every changed critical path |
 | Dependencies ([`vet-deps.sh`](../scripts/openidea/vet-deps.sh)) | the lockfiles of everything we build, against [OSV](https://osv.dev) (RustSec, GitHub advisories, OpenSSF malicious packages) | known-malicious package: **blocked**; advisory scored 7.0+ not in [accepted-advisories.txt](../scripts/openidea/vet/accepted-advisories.txt): approval |
 | Supply chain ([`vet_supply.py`](../scripts/openidea/vet_supply.py)) | packages not from crates.io or the npm registry with an integrity hash; git dependencies, which must be forks listed in [git-deps.txt](../scripts/openidea/vet/git-deps.txt) and whose own commits on top of the project they fork are diffed and pattern-scanned; new packages; every added or upgraded crate, downloaded and checked against `Cargo.lock`, for build scripts, proc macros and prebuilt binaries; for every upgraded crate and npm package, who published the new version and what changed in it (both versions downloaded, checked against the lockfile hashes and diffed through the pattern scan) | a new package, a version published by an account or trusted publisher that published none of the package's previous 20 versions, or that lost the provenance its predecessor had (how stolen accounts and tokens show up), an upgrade whose changes add obfuscation, credential access, persistence, TLS changes, binaries or build-time files (hosts and process, network or native use in upgrades are listed only, except in build scripts, where every rule holds and the diff is shown), a new fork revision, a crate that gains a build script, becomes a proc macro or adds binaries, a new crate with any of those, or an unlisted source |
+| Destinations and capabilities (`vet.py`, `vet_supply.py`) | the hosts and IP addresses upstream's change names in shipped code (comments, XML namespaces, schema text and translations aside), and those every new crate or npm package names anywhere in its code or an upgrade adds; new packages grouped by what they can do ([capabilities.txt](../scripts/openidea/vet/capabilities.txt): peer-to-peer and relays, router port mapping, raw networking, script engines, native loading, credentials, camera and screen, telemetry, …) | a hard-coded public IP address in a dependency; the rest is shown first in the summary, so a release that adds a relay or a new kind of behaviour says so at the top |
 
 Upstream changes around 2,500 files a release, so most releases will be held. A held run waits in the
 `openidea-vet` environment: read the run's summary (the full report is the `vet-report` artifact),
@@ -125,6 +126,17 @@ only `github.com` and `release-assets.githubusercontent.com` (our plugin index).
 
 The check sees hosts, not what's sent (TLS isn't inspected), and only what a first launch does
 in two minutes. Code paths behind user actions or timers can still reach other hosts.
+
+## Hosts in the binary
+
+The `binary-hosts` job reads the built app's executables as data
+([`binary_hosts.py`](../scripts/openidea/binary_hosts.py)) and lists the hosts and IP addresses in
+them that weren't in the previous release's (checked by its attestation) and that no allowlist
+covers. This sees what dependencies compiled in, including destinations behind features a first
+launch never opens (0.1.60's phone pairing brought iroh's relays and its DNS service). Any new one
+holds the release in the `openidea-vet` environment (`approve-release`) until a person has read the
+job's summary. The front end is stored compressed in the binary and isn't read here; its code and
+packages are covered by the vet.
 
 ## Not covered
 

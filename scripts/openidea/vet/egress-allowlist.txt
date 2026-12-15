@@ -128,3 +128,9 @@ www.ruby-lang.org
 www.swift.org
 www.w3.org
 ziglang.org
+# XML namespace and spec identifiers: written into files as names, never fetched (v0.1.60)
+java.sun.com
+xmlns.jcp.org
+jakarta.ee
+schemas.android.com
+hawser.github.com

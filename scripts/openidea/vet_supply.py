@@ -25,17 +25,24 @@
     build-time files hold the release; hosts and process, network or native use are listed only
     (the runtime egress check covers connections). In a build script, which runs on our runners,
     every rule holds; its diff is shown in the report.
+  - Destinations: the hosts and IP addresses that new crates name in their code (all of it) and
+    upgrades add (their diffs), with vet.py's rules for what counts. A hard-coded public IP holds
+    the release; hosts are listed. Dependencies' connections are invisible to the source vet.
+  - Capabilities: new packages grouped by what they can do (<config>/capabilities.txt: peer-to-peer,
+    port mapping, script engines, ...), so a release that adds a new kind of behaviour says so.
 
 Packages are read as data and never run: diffed packages are written to a scratch git repository
 that only git and vet.py read. Writes <out>/supply.json
-({"findings": [...], "crates": [...], "forks": [...]}), <out>/supply.md, and per-fork diffs and
-vet output under <out>/forks/.
+({"findings": [...], "crates": [...], "forks": [...]}), <out>/supply.md, <out>/supply-overview.md
+(destinations and capabilities, for the top of the summary), and per-fork diffs and vet output
+under <out>/forks/.
 """
 
 import argparse
 import difflib
 import fnmatch
 import hashlib
+import importlib.util
 import io
 import json
 import re
@@ -53,10 +60,14 @@ LOCKFILES = ["Cargo.lock", "pnpm-lock.yaml", "plugins/official/*/Cargo.lock",
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 EXEC_MAGIC = (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\x7fELF", b"MZ", b"\x00asm", b"!<arch>\n")
 VET = Path(__file__).with_name("vet.py")
+_spec = importlib.util.spec_from_file_location("vet", VET)
+vet = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(vet)
 USER_AGENT = "homebrew-tap-vet (https://github.com/core0-io/homebrew-tap)"
 PUBLISHER_HISTORY = 20
 # vet.py rules that hold the release when they fire in a dependency's diff (others are listed).
-DEP_HOLD = {"tls", "secrets", "persistence", "obfuscation", "binary", "build-time"}
+DEP_HOLD = {"tls", "secrets", "persistence", "obfuscation", "binary", "build-time"}  # IP literals hold as dep-ip
+MAX_NEW_NPM = 300  # new npm packages downloaded to read their destinations
 MAX_PACKAGE = 256 << 20
 
 
@@ -157,7 +168,7 @@ def diff_scan(old, new, config):
         commits.append(subprocess.run([*g, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip())
     out = tmp / "_vet"
     subprocess.run([sys.executable, "-I", str(VET), "--repo", str(tmp), "--base", commits[0], "--head", commits[1],
-                    "--config", str(config), "--out", str(out)], check=True, stdout=subprocess.DEVNULL)
+                    "--config", str(config), "--out", str(out), "--no-rdap"], check=True, stdout=subprocess.DEVNULL)
     found = [f for f in json.loads((out / "findings.json").read_text())["findings"] if f["rule"] != "critical"]
     changed_build = {}
     for p in sorted(new):
@@ -248,11 +259,55 @@ def crate_facts(data, name, version):
         facts["build_script"] = isinstance(build, str) or (build is None and prefix + "build.rs" in members)
         facts["proc_macro"] = bool(manifest.get("lib", {}).get("proc-macro") or manifest.get("lib", {}).get("proc_macro"))
         facts["links"] = pkg.get("links")
+        facts["categories"] = [c for c in pkg.get("categories") or [] if isinstance(c, str)]
+        facts["keywords"] = [k for k in pkg.get("keywords") or [] if isinstance(k, str)]
         for path, m in members.items():
             head = tar.extractfile(m).read(8)
             if head.startswith(EXEC_MAGIC):
                 facts["binaries"].append(path[len(prefix):])
     return facts
+
+
+PACKAGE_CODE = re.compile(r"\.(rs|c|h|cc|cpp|hpp|m|mm|js|mjs|cjs|jsx|ts|tsx|vue|svelte|html)$")
+
+
+def package_destinations(files, allow):
+    """{host or IP: kind} named in a package's code (not manifests' metadata, scripts, tests,
+    docs, examples or comments)."""
+    out = {}
+    for path, data in files.items():
+        if (not PACKAGE_CODE.search(path) or not vet.is_scanned(path) or vet.TESTISH.search(path)
+                or path.endswith(".d.ts") or b"\0" in data[:8000]):
+            continue
+        text = data.decode("utf-8", "replace")
+        skip = vet.rust_test_lines(text) if path.endswith(".rs") else set()
+        for n, line in enumerate(text.splitlines(), 1):
+            if n not in skip:
+                for rule, host in vet.destinations(path, line, allow):
+                    out.setdefault(host, {"kind": "IP" if rule == "ip-literal" else "host", "where": f"{path}:{n}"})
+    return out
+
+
+def load_capabilities(path):
+    """[(capability, [(kind, compiled regex or slug)])] from capabilities.txt."""
+    caps = []
+    for line in vet.load_list(path):
+        name, _, spec = line.partition("|")
+        matchers = []
+        for m in spec.split():
+            kind, _, value = m.partition(":")
+            matchers.append((kind, value if kind == "category" else re.compile(rf"(?:{value})")))
+        caps.append((name.strip(), matchers))
+    return caps
+
+
+def capability_of(caps, name, categories=(), keywords=()):
+    for cap, matchers in caps:
+        for kind, m in matchers:
+            if (kind == "name" and m.fullmatch(name) or kind == "category" and m in categories
+                    or kind == "keyword" and any(m.fullmatch(k.lower()) for k in keywords)):
+                return cap
+    return None
 
 
 def load_forks(path):
@@ -307,8 +362,16 @@ def main():
     a.out.mkdir(parents=True, exist_ok=True)
     known_forks = load_forks(a.config / "git-deps.txt")
 
+    allow = vet.load_list(a.config / "egress-allowlist.txt")
+    caps = load_capabilities(a.config / "capabilities.txt")
     findings, crates, forks, versions_changed = [], {}, {}, 0
     npm_upgrades = {}  # (name, version) -> {previous, integrity, old_integrity, lockfiles}
+    new_npm = {}  # (name, version) -> integrity, for packages new to a pnpm lockfile
+    dep_dests = {}  # host or IP -> {kind, packages, where}
+
+    def dest(host, d, package):
+        e = dep_dests.setdefault(host, {"kind": d["kind"], "packages": set(), "where": f"{package}: {d['where']}"})
+        e["packages"].add(package)
     INTEGRITY = re.compile(r"integrity:\s*([A-Za-z0-9]+-[A-Za-z0-9+/=]+)")
 
     def add(rule, path, detail, text=""):
@@ -346,6 +409,9 @@ def main():
                 continue
             if name not in before_names:
                 add("dep-new", lock, f"{name} {version}", "new package")
+                m = INTEGRITY.search(p.get("resolution") or "")
+                if lock.endswith("pnpm-lock.yaml") and m:
+                    new_npm[(name, version)] = m.group(1)
             old = before_versions.get((name, p.get("source")), set())
             if version in old:
                 continue
@@ -388,11 +454,21 @@ def main():
                 if new_bins:
                     add("dep-build", c["lockfiles"][0], f"{c['name']} {c['previous']} → {c['version']}",
                         f"new prebuilt binaries: {', '.join(new_bins[:5])}")
-            elif c["facts"]["build_script"] or c["facts"]["proc_macro"] or c["facts"]["binaries"]:
-                add("dep-build", c["lockfiles"][0], f"{c['name']} {c['version']}", "new crate with build-time code or prebuilt binaries")
+            else:
+                if c["facts"]["build_script"] or c["facts"]["proc_macro"] or c["facts"]["binaries"]:
+                    add("dep-build", c["lockfiles"][0], f"{c['name']} {c['version']}", "new crate with build-time code or prebuilt binaries")
+                for host, d in package_destinations(package_files(new_data, "crates.io"), allow).items():
+                    dest(host, d, f"{c['name']} {c['version']}")
         except Exception as e:  # noqa: BLE001 - a crate we can't check holds the release
             c["error"] = str(e)
             add("dep-build", c["lockfiles"][0], f"{c['name']} {c['version']}", f"couldn't check: {e}")
+
+    for (name, version), integrity in sorted(new_npm.items())[:MAX_NEW_NPM]:
+        try:
+            for host, d in package_destinations(package_files(npm_tarball(name, version, integrity), "npm"), allow).items():
+                dest(host, d, f"{name}@{version}")
+        except Exception as ex:  # noqa: BLE001 - its destinations are unknown; the new package holds anyway
+            dest(f"(couldn't read {name}@{version}: {ex})", {"kind": "error", "where": ""}, f"{name}@{version}")
 
     for (name, version), e in sorted(npm_upgrades.items()):
         try:
@@ -421,7 +497,9 @@ def main():
             build_diffs.append({"package": what, "path": path, "diff": d})
         for f in found:
             entry = {"package": what, "ecosystem": eco, **f}
-            if f["rule"] in DEP_HOLD or f["path"].rsplit("/", 1)[-1] == "build.rs":
+            if f["rule"] in ("egress", "ip-literal") and f.get("holds", True):
+                dest(f["detail"], {"kind": "IP" if f["rule"] == "ip-literal" else "host", "where": f"{f['path']}:{f['line']}"}, what)
+            if f["rule"] in DEP_HOLD and f.get("holds", True) or f["path"].rsplit("/", 1)[-1] == "build.rs":
                 add("dep-diff", lock, what, f"{f['rule']} in {f['path']}:{f['line']}: {f['detail']} | {f['text'][:120]}")
             else:
                 dep_listed.append(entry)
@@ -453,10 +531,59 @@ def main():
             for f in r["findings"]:
                 add("fork", f"{fork}/{f['path']}:{f['line']}", f"{f['rule']}: {f['detail']}", f["text"])
 
+    # A dependency that hard-codes a public IP address holds the release, with who holds the address.
+    for host, d in sorted(dep_dests.items()):
+        if d["kind"] == "IP":
+            d["owner"] = vet.rdap_owner(host)
+            add("dep-ip", d["where"].split(":", 1)[0], host, f"hard-coded IP address ({d['owner']}) in {d['where']}")
+
+    # New packages by what they can do.
+    new_by_cap = {}
+    for c in crates.values():
+        if not c["previous"]:
+            f = c.get("facts") or {}
+            cap = capability_of(caps, c["name"], f.get("categories", []), f.get("keywords", []))
+            new_by_cap.setdefault(cap, []).append(f"{c['name']} {c['version']}")
+    for name, version in sorted(new_npm):
+        new_by_cap.setdefault(capability_of(caps, name), []).append(f"{name}@{version}")
+
     crate_list = sorted(crates.values(), key=lambda c: c["name"])
     (a.out / "supply.json").write_text(json.dumps({"findings": findings, "crates": crate_list, "forks": fork_reports,
                                                    "upgrades": [u[:4] for u in upgrades], "listed": dep_listed,
-                                                   "build_diffs": build_diffs}, indent=1))
+                                                   "build_diffs": build_diffs,
+                                                   "destinations": {h: {**d, "packages": sorted(d["packages"])}
+                                                                    for h, d in dep_dests.items()},
+                                                   "capabilities": new_by_cap}, indent=1, default=list))
+
+    ov = ["## Dependencies: destinations and capabilities", ""]
+    if not a.base:
+        ov.append("Baseline: dependencies aren't downloaded for a baseline.")
+    else:
+        ov += ["### Network destinations in dependencies", ""]
+        if dep_dests:
+            ov += [f"Hosts and IP addresses that new packages name in their code, or that upgrades add ({len(dep_dests)}). "
+                   "A hard-coded IP address holds the release; hosts are listed (connections show in the runtime egress check "
+                   "and the app binary comparison).", "",
+                   "| | Destination | Packages | First seen |", "|---|---|---|---|"]
+            for host, d in sorted(dep_dests.items(), key=lambda x: (x[1]["kind"] != "IP", x[0]))[:200]:
+                pk = sorted(d["packages"])
+                mark = "⚠️ IP" if d["kind"] == "IP" else ("error" if d["kind"] == "error" else "")
+                owner = f" ({d['owner']})" if d.get("owner") else ""
+                ov.append(f"| {mark} | `{host}`{owner.replace('|', '¦')} | {', '.join(pk[:4])}{f' (+{len(pk) - 4})' if len(pk) > 4 else ''} | "
+                          f"`{d['where'].replace('|', '¦')[:120]}` |")
+            if len(dep_dests) > 200:
+                ov.append(f"| | … {len(dep_dests) - 200} more in supply.json | | |")
+        else:
+            ov.append("New and upgraded packages name no hosts outside the allowlist.")
+        ov.append("")
+        if new_by_cap:
+            ov += ["### New dependencies by capability", "", "| Capability | Packages |", "|---|---|"]
+            order = [c for c, _ in caps] + [None]
+            for cap in sorted(new_by_cap, key=order.index):
+                pk = sorted(new_by_cap[cap])
+                ov.append(f"| {cap or 'Other'} | {len(pk)}: {', '.join(pk[:25])}{f', … (+{len(pk) - 25})' if len(pk) > 25 else ''} |")
+            ov.append("")
+    (a.out / "supply-overview.md").write_text("\n".join(ov) + "\n")
 
     md = ["## Supply chain", ""]
     md.append(f"{len(findings)} findings; {len(crate_list)} crates added or upgraded; {versions_changed} other version changes; "

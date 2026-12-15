@@ -13,7 +13,10 @@ checkout is run, and git runs with external diff drivers and textconv disabled.
 
 Rules (a finding under a rule marked * is listed in the report but doesn't hold the build; any
 other finding needs a person's approval before anything is built):
-  egress        a URL host not in egress-allowlist.txt
+  egress        a URL host not in egress-allowlist.txt (not in comments, XML namespaces, $schema
+                values or translation files)
+  ip-literal    a public IP address written into code as a destination (in a URL, as ip:port or
+                as a quoted address), with its holder and country from RDAP
   tls           certificate or hostname checking turned off
   secrets       reads SSH keys, keychains, browser data, cloud or token env vars
   persistence   launch agents, cron, shell profiles, login items
@@ -27,19 +30,26 @@ other finding needs a person's approval before anything is built):
   binary        executable binaries (Mach-O, ELF, PE, wasm, jar/class) added or changed
   critical      a change under critical-paths.txt (signature checks, sandbox, updaters, SSH, ...)
 In full mode process/network/native/embed/build-time are counted per crate, not listed.
+Egress and obfuscation findings in test-only files (tests.rs, *_tests.rs, test vectors), and any
+finding in a front-end module that is only imported under `import.meta.env.DEV` (left out of
+production builds), are listed without holding the build.
 An IDE adds these * patterns by the hundred each release; holding on them would bury the few
 findings that matter. Network behaviour is checked when the built app runs instead.
 
-The report shows the diff of every changed critical path, so it can be reviewed in place.
+The report shows the diff of every changed critical path, so it can be reviewed in place, and
+<out>/destinations.md lists every network destination (host or IP) the change names, for the top
+of the summary.
 """
 
 import argparse
 import fnmatch
+import ipaddress
 import json
 import posixpath
 import re
 import subprocess
 import sys
+import urllib.request
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -74,6 +84,18 @@ RULES = {
 }
 INVENTORY = {"process", "network", "native", "embed", "build-time"}
 LISTED_ONLY = {"process", "network", "native"}  # reported, but don't hold the build
+# Test-only by convention (Rust test modules, test vectors): nothing they name is contacted.
+TESTISH = re.compile(r"(^|/)tests\.rs$|_tests?\.rs$|(^|/)test_?vectors?(/|\.rs$)|(^|/)test-vectors?/")
+TESTISH_LISTED = {"egress", "ip-literal", "obfuscation"}
+# Display text, not code: URLs in translations are shown to the user.
+DISPLAY_TEXT = re.compile(r"(^|/)(locales?|i18n|lang|translations)/.*\.json$")
+COMMENT = re.compile(r"^\s*(//|/\*|\*|#(?!\[)|<!--|@?rem\s|--\s)", re.I)
+# XML namespace declarations, JSON schema ids and JSON descriptions name URLs nobody fetches.
+NOT_A_DESTINATION = re.compile(r"""\bxmlns(:[\w-]+)?\s*=\s*["'][^"']*["']"""
+                               r"""|["'](\$schema|\$id|description|markdownDescription)["']\s*:\s*"(\\.|[^"\\])*\"""")
+IPV4 = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
+IPV6_URL = re.compile(r"://\[([0-9A-Fa-f:.]+)\]")
+FRONTEND = re.compile(r"\.(ts|tsx|js|jsx|mjs|vue|svelte)$")
 CRITICAL_DIFF_LINES = 400  # per file, in the report
 URL = re.compile(r"\b(?:https?|wss?|ftp)://([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+)")
 
@@ -118,11 +140,61 @@ BUILD_LINE = R(r"proc-macro\s*=\s*true|\bgit\s*=\s*\"|\bbranch\s*=|\brev\s*=\s*\
                r"|source\s*=\s*\"git\+|registry\s*=|\[registries|\[source")
 
 
-def scan_line(path, line, allow):
-    hits = []
+PLACEHOLDER_IPS = {"1.2.3.4", "4.3.2.1"}
+
+
+def is_public_ip(text):
+    """A public unicast host address: not private, multicast, a network or broadcast address
+    (x.x.x.0 / .255, mostly netmasks and prefixes in code) or a placeholder. Public DNS resolvers
+    count: hard-coding one is a way around the system's DNS."""
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    if not ip.is_global or ip.is_multicast or text in PLACEHOLDER_IPS:
+        return False
+    return not (ip.version == 4 and text.rsplit(".", 1)[1] in ("0", "255"))
+
+
+def ip_literals(line):
+    """Public IP addresses written as destinations: in a URL, as ip:port, or as a quoted address."""
+    out = []
+    for m in IPV4.finditer(line):
+        before, after = line[max(0, m.start() - 3):m.start()], line[m.end():m.end() + 1]
+        quoted = before[-1:] in ("\"", "'", "`") and after in ("\"", "'", "`", "/")
+        if (before.endswith("://") or quoted or after == ":") and is_public_ip(m.group(1)):
+            out.append(m.group(1))
+    out += [ip for ip in IPV6_URL.findall(line) if is_public_ip(ip)]
+    return out
+
+
+def destinations(path, line, allow):
+    """(rule, host or IP) for each network destination a line of code names."""
+    if DISPLAY_TEXT.search(path) or COMMENT.match(line):
+        return []
+    line = NOT_A_DESTINATION.sub("", line)
+    hits = [("ip-literal", ip) for ip in ip_literals(line)]
     for host in URL.findall(line):
-        if not host_allowed(host, allow):
-            hits.append(("egress", host))
+        if not IPV4.fullmatch(host) and not host_allowed(host, allow):
+            hits.append(("egress", host.lower().rstrip(".")))
+    return hits
+
+
+def rdap_owner(ip):
+    """Who holds an IP address and where, from RDAP (rdap.org forwards to the regional registry)."""
+    try:
+        req = urllib.request.Request(f"https://rdap.org/ip/{ip}", headers={
+            "Accept": "application/rdap+json", "User-Agent": "homebrew-tap-vet (https://github.com/core0-io/homebrew-tap)"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            d = json.load(r)
+    except Exception as e:  # noqa: BLE001 - the lookup informs the reviewer; the finding holds regardless
+        return f"RDAP lookup failed: {e}"
+    descr = next((r["description"][0] for r in d.get("remarks", []) if r.get("description")), "")
+    return ", ".join(p for p in (d.get("name"), descr, d.get("country")) if p) or "unknown"
+
+
+def scan_line(path, line, allow):
+    hits = destinations(path, line, allow)
     for rule, rx in RULES.items():
         m = rx.search(line)
         if m:
@@ -234,6 +306,7 @@ def main():
     ap.add_argument("--config", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--ignore-binaries", action="append", default=[], help="globs of binaries we rebuild or remove")
+    ap.add_argument("--no-rdap", action="store_true", help="don't look up who holds the IP addresses found")
     a = ap.parse_args()
     allow = load_list(a.config / "egress-allowlist.txt")
     critical = load_list(a.config / "critical-paths.txt")
@@ -241,12 +314,34 @@ def main():
     a.out.mkdir(parents=True, exist_ok=True)
     findings, inventory = [], defaultdict(Counter)
 
+    dev_cache = {}
+
+    def dev_only(path):
+        """A front-end module that every importer loads only under import.meta.env.DEV, which Vite
+        replaces with false in production builds, dropping the import."""
+        if not FRONTEND.search(path):
+            return False
+        if path not in dev_cache:
+            stem = re.escape(posixpath.splitext(posixpath.basename(path))[0])
+            pattern = r"""["'][^"']*/""" + stem + r"""(\.[jt]sx?)?["']"""
+            r = subprocess.run(["git", "-C", a.repo, "grep", "-n", "-E", pattern, a.head, "--",
+                                "*.ts", "*.tsx", "*.js", "*.jsx", "*.mjs", "*.vue", "*.svelte"], capture_output=True, text=True)
+            # <rev>:<path>:<line>:<text>
+            refs = [l for l in r.stdout.splitlines() if l.split(":", 3)[1:2] != [path]]
+            dev_cache[path] = bool(refs) and all("import.meta.env.DEV" in l.split(":", 3)[-1] for l in refs)
+        return dev_cache[path]
+
     def add(rule, path, line, text, detail):
         if a.base is None and rule in INVENTORY:
             inventory[rule][crate_of(path)] += 1
-        else:
-            findings.append({"rule": rule, "path": path, "line": line, "detail": detail, "text": text.strip()[:240],
-                             "holds": rule not in LISTED_ONLY})
+            return
+        holds, note = rule not in LISTED_ONLY, ""
+        if holds and rule in TESTISH_LISTED and TESTISH.search(path):
+            holds, note = False, "test-only file"
+        elif holds and rule not in ("critical", "binary", "build-time", "embed") and dev_only(path):
+            holds, note = False, "dev-only: imported only under import.meta.env.DEV"
+        findings.append({"rule": rule, "path": path, "line": line, "detail": detail, "text": text.strip()[:240],
+                         "holds": holds, **({"note": note} if note else {})})
 
     def check_binary(path, sha):
         if any(fnmatch.fnmatch(path, g) for g in rebuilt) or SKIP.search(path):
@@ -311,9 +406,34 @@ def main():
                     add(rule, path, n, line, detail)
         mode = f"full tree at {a.head[:12]} ({len(files)} files), the baseline"
 
+    # Every network destination the change names, by host, for the top of the summary.
+    dests = {}
+    for f in findings:
+        if f["rule"] in ("egress", "ip-literal"):
+            d = dests.setdefault(f["detail"], {"kind": "IP" if f["rule"] == "ip-literal" else "host", "where": [], "holds": False})
+            d["where"].append(f"{f['path']}:{f['line']}")
+            d["holds"] = d["holds"] or f["holds"]
+    for ip, d in dests.items():
+        if d["kind"] == "IP":
+            d["owner"] = "not looked up" if a.no_rdap else rdap_owner(ip)
+    dmd = ["## Network destinations", ""]
+    if not a.base:
+        dmd.append("Baseline: hosts are counted in the vet report below rather than listed here.")
+    elif not dests:
+        dmd.append("This change names no new hosts or IP addresses in shipped code.")
+    else:
+        dmd += [f"Hosts and IP addresses this change names in shipped code ({len(dests)}). A hard-coded public IP "
+                "address always holds the build; hosts in test-only or dev-only files are listed only.", "",
+                "| | Destination | Held by | Where |", "|---|---|---|---|"]
+        for host, d in sorted(dests.items(), key=lambda x: (x[1]["kind"] != "IP", not x[1]["holds"], x[0])):
+            where = ", ".join(f"`{w}`" for w in d["where"][:3]) + (f" (+{len(d['where']) - 3})" if len(d["where"]) > 3 else "")
+            mark = "⚠️ IP" if d["kind"] == "IP" and d["holds"] else ("holds" if d["holds"] else "listed")
+            dmd.append(f"| {mark} | `{host}` | {d.get('owner', '').replace('|', '¦')} | {where} |")
+    (a.out / "destinations.md").write_text("\n".join(dmd) + "\n")
+
     (a.out / "findings.json").write_text(json.dumps(
         {"mode": "diff" if a.base else "full", "base": a.base, "head": a.head, "findings": findings,
-         "holding": sum(f["holds"] for f in findings),
+         "holding": sum(f["holds"] for f in findings), "destinations": dests,
          "inventory": {k: dict(v) for k, v in inventory.items()}}, indent=1))
 
     by_rule = defaultdict(list)
@@ -327,14 +447,16 @@ def main():
         out += [f"{holding} findings hold the build; {len(findings) - holding} are listed only.", "",
                 "| Rule | Findings | Holds the build |", "|---|---|---|"]
         out += [f"| {r} | {len(v)} | {'no' if r in LISTED_ONLY else 'yes'} |" for r, v in sorted(by_rule.items())] + [""]
-    order = ["egress", "tls", "secrets", "persistence", "obfuscation", "binary", "critical", "build-time", "embed", "process", "network", "native"]
+    order = ["ip-literal", "egress", "tls", "secrets", "persistence", "obfuscation", "binary", "critical", "build-time", "embed", "process", "network", "native"]
     for rule in order:
         items = by_rule.get(rule, [])
         if not items:
             continue
         out += [f"### {rule} ({len(items)}{', listed only' if rule in LISTED_ONLY else ''})", "", "| Where | Match | Line |", "|---|---|---|"]
-        for f in items[:150]:
+        for f in sorted(items, key=lambda f: not f["holds"])[:150]:
             where = f"`{f['path']}:{f['line']}`" if f["line"] else f"`{f['path']}`"
+            if f.get("note"):
+                where += f" ({f['note']}, listed only)"
             out.append(f"| {where} | `{str(f['detail']).replace('|', '¦')}` | `{f['text'][:120].replace('|', '¦').replace('`', '´')}` |")
         if len(items) > 150:
             out.append(f"| … {len(items) - 150} more in findings.json | | |")

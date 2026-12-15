@@ -64,7 +64,7 @@ vet)
       echo
       echo "$n scanner findings hold the build, $s supply-chain findings, advisories: $(case "$code" in 0) echo passed;; 10) echo "need approval";; 20) echo "**malicious package**";; esac)."
       echo
-      sed 's/^## /#### /' "$o/supply.md" "$o/deps.md" "$o/report.md"
+      sed -E 's/^(##+) /\1## /' "$o/destinations.md" "$o/supply-overview.md" "$o/supply.md" "$o/deps.md" "$o/report.md"
     } >> "$out/extra.md"
     rm -rf "$src"
   done < <(jq -c '.[]' "$extras")

@@ -1,0 +1,20 @@
+# What new dependencies can do, for "New dependencies by capability" in the vet summary.
+#   <capability>|<matcher> <matcher> ...
+# A matcher is name:<regex> (the whole package name), category:<crates.io category slug>
+# or keyword:<regex> (a whole crates.io keyword). npm packages are matched by name only.
+# The first capability that matches wins, so the more specific ones come first.
+Peer-to-peer, NAT traversal, relays|name:(iroh|iroh-.*|libp2p.*|noq.*|quinn.*|webrtc.*|str0m|n0-.*|stun.*|turn.*|ice.*|magicsock|tailscale.*|simple-peer|peerjs) keyword:(p2p|peer-to-peer|nat-traversal|hole-?punching|relay|stun|turn|ice)
+Router port mapping (UPnP, NAT-PMP, PCP)|name:(igd|igd-next|natpmp|portmapper|.*upnp.*|nat-pmp.*|pcp.*|easy-upnp) keyword:(upnp|nat-pmp|natpmp|pcp|igd|port-?mapping)
+Network interfaces, raw sockets, routing|name:(netdev|netwatch|netlink-.*|rtnetlink|pnet.*|ipconfig|mac-addr|mac_address|if-addrs|get_if_addrs|local-ip-address|default-net|network-interface|socket-pktinfo|raw-socket.*) keyword:(netlink|raw-socket|network-interface|pcap)
+DNS resolution|name:(hickory-.*|trust-dns-.*|n0-dns-.*|.*-dns-resolver|domain|simple-dns|mdns.*|.*mdns.*|swarm-discovery|pkarr) keyword:(dns|mdns|dns-sd)
+Embedded script engines|name:(rquickjs.*|quickjs.*|boa_.*|deno_.*|v8|rusty_v8|mlua.*|rlua|rhai|wasmtime.*|wasmer.*|wasmi.*|pyo3.*|rustpython.*|starlark|vm2|isolated-vm|quickjs-emscripten) keyword:(javascript-engine|scripting|interpreter|wasm-runtime)
+Loading native code|name:(libloading|dlopen.*|bindgen|clang-sys|libffi.*|ffi-napi|node-ffi.*|koffi) keyword:(dlopen|ffi)
+Running other programs|name:(duct|subprocess|shell-words|which|command-group|execa|cross-spawn|shelljs|portable-pty|pty-process|node-pty) keyword:(process|subprocess|pty|shell)
+Remote access, SSH|name:(russh.*|ssh2|thrussh.*|ssh-.*|libssh.*|openssh.*|node-ssh) keyword:(ssh|sftp)
+Credentials, keychains|name:(keyring|security-framework.*|secret-service|keytar|.*keychain.*|.*credential.*) keyword:(keychain|keyring|credentials|password)
+Camera, microphone, screen, clipboard|name:(nokhwa|cpal|xcap|screenshots|scap|arboard|clipboard.*|.*barcode-scanner.*|.*camera.*|.*screen-?capture.*|.*clipboard.*) keyword:(camera|microphone|audio-input|screen-?capture|screenshot|clipboard|barcode|qr-?scanner)
+Telemetry, analytics, crash reporting|name:(sentry.*|@sentry/.*|opentelemetry.*|@opentelemetry/.*|posthog.*|segment.*|mixpanel.*|amplitude.*|datadog.*|dd-trace|bugsnag.*|rollbar.*|newrelic.*|@vercel/analytics|@datadog/.*) keyword:(telemetry|analytics|tracking|crash-reporting)
+Self-update, installers|name:(self_update|self-replace|tauri-plugin-updater|velopack|electron-updater|squirrel.*) keyword:(updater|self-update|auto-update)
+TLS, cryptography|category:cryptography name:(rustls.*|ring|openssl.*|native-tls|aws-lc-.*|boring.*) keyword:(tls|crypto|cryptography|encryption)
+Networking (general)|category:network-programming category:web-programming::http-client category:web-programming::websocket keyword:(network|networking|http|websocket|quic|tcp|udp)
+Operating system APIs|category:os category:os::macos-apis category:os::unix-apis category:os::windows-apis

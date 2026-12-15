@@ -229,7 +229,9 @@ jobs:
           n="$(jq '.holding' vet/findings.json)"
           listed="$(jq '[.findings[] | select(.holds | not)] | length' vet/findings.json)"
           supply="$(jq '.findings | length' vet/supply.json)"
-          cat vet/supply.md vet/deps.md vet/lock-updates.md vet/report.md vet/extra.md > vet/summary.md
+          # What to look at first: network destinations (upstream's code, then its dependencies) and
+          # what new dependencies can do; then the details.
+          cat vet/destinations.md vet/supply-overview.md vet/supply.md vet/deps.md vet/lock-updates.md vet/report.md vet/extra.md > vet/summary.md
           # The job summary has a 1 MiB limit; the full report is in the vet-report artifact.
           head -c 1000000 vet/summary.md >> "$GITHUB_STEP_SUMMARY"
           summary="$mode review: $n scanner findings (plus $listed listed only), $supply supply-chain findings, $EXTRA in extra plugins, advisories $( case "$DEPS" in 0) echo passed;; 10) echo "needs approval";; 20) echo "found a malicious package";; esac)"
@@ -762,13 +764,70 @@ jobs:
         if: always()
         with: { name: egress, path: egress/, retention-days: 14 }
 
+  # Hosts and IP addresses in the built app's executables, compared with the previous release's
+  # (scripts/openidea/binary_hosts.py). Dependencies' destinations are invisible to the source vet;
+  # new ones hold the release for a second look (approve-release). Runs nothing it reads.
+  binary-hosts:
+    name: Hosts in the app binary
+    needs: [check, sign-app]
+    if: "!cancelled() && needs.sign-app.result == 'success'"
+    runs-on: ubuntu-latest
+    outputs:
+      new: ${{ steps.compare.outputs.new }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PREVIOUS: ${{ needs.check.outputs.previous }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: app-release, path: app }
+      - name: Previous release
+        run: |
+          set -euo pipefail
+          mkdir -p prev
+          [ -n "$PREVIOUS" ] || { echo "no previous release"; exit 0; }
+          if gh release download "openidea-v$PREVIOUS" -R "$GITHUB_REPOSITORY" -p "OpenIDEA_${PREVIOUS}_aarch64.app.zip" -D prev; then
+            # Ours, built by this workflow on main: the comparison is only as good as its baseline.
+            gh attestation verify prev/*.zip --repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/openidea.yml" \
+              --source-ref refs/heads/main --deny-self-hosted-runners >/dev/null
+          else
+            echo "::warning::couldn't download release $PREVIOUS; every host counts as new"
+          fi
+      - name: Compare
+        id: compare
+        run: |
+          set -euo pipefail
+          old=(); prev="$(find prev -name '*.zip' -print -quit)"
+          [ -z "$prev" ] || old=(--old "$prev" --old-label "release $PREVIOUS")
+          python3 -I scripts/openidea/binary_hosts.py --new app/OpenIDEA_*.zip "${old[@]}" \
+            --allow scripts/openidea/vet/egress-allowlist.txt --allow scripts/openidea/vet/runtime-egress-allowlist.txt \
+            --out binary-hosts | tee -a "$GITHUB_OUTPUT"
+          cat binary-hosts/binary-hosts.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: binary-hosts, path: binary-hosts/, retention-days: 30 }
+
+  # New hosts in the binary: a person reads the binary-hosts job summary before anything is released.
+  approve-release:
+    name: Approve new hosts in the binary
+    needs: [binary-hosts]
+    if: "!cancelled() && needs.binary-hosts.result == 'success' && needs.binary-hosts.outputs.new != '0'"
+    runs-on: ubuntu-latest
+    environment: openidea-vet
+    steps:
+      - env:
+          NEW: ${{ needs.binary-hosts.outputs.new }}
+        run: echo "Approved - $NEW new hosts or IP addresses in the app binary"
+
   publish:
     name: Release and update cask
-    needs: [check, vet, java-helpers, plugins, sign-plugins, sign-servers, app, sign-app, egress]
+    needs: [check, vet, java-helpers, plugins, sign-plugins, sign-servers, app, sign-app, egress, binary-hosts, approve-release]
     # Servers are optional: sign-servers is skipped when they aren't built.
     if: >-
       always() && needs.check.outputs.build == 'true' &&
       needs.java-helpers.result == 'success' && needs.sign-plugins.result == 'success' && needs.sign-app.result == 'success' && needs.egress.result == 'success' &&
+      needs.binary-hosts.result == 'success' &&
+      (needs.approve-release.result == 'success' || (needs.approve-release.result == 'skipped' && needs.binary-hosts.outputs.new == '0')) &&
       (needs.sign-servers.result == 'success' || (needs.sign-servers.result == 'skipped' && needs.check.outputs.servers != 'true'))
     runs-on: ubuntu-latest
     # One release at a time; a queued one waits rather than being dropped.
@@ -795,6 +854,7 @@ jobs:
       APP_LOCKS: ${{ needs.app.outputs.locks }}
       PLUGIN_LOCKS: ${{ needs.plugins.outputs.locks }}
       APPROVAL: ${{ needs.vet.outputs.needs_approval }}
+      BINARY_HOSTS: ${{ needs.binary-hosts.outputs.new }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -838,6 +898,7 @@ jobs:
             echo "| macOS app | Apple Silicon, $signing |"
             echo "| Build run | $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID |"
             echo "| Vetted | $VET$([ "$APPROVAL" = true ] && echo "; approved by a person" || echo "; nothing flagged") (report: the run's \`vet-report\` artifact) |"
+            echo "| Hosts in the binary | $([ "$BINARY_HOSTS" = 0 ] && echo "none new since the previous release" || echo "$BINARY_HOSTS new since the previous release; approved by a person") (the run's \`binary-hosts\` artifact) |"
             echo
             echo "Everything here was compiled from that commit with [scripts/openidea/patch.sh](https://github.com/$GITHUB_REPOSITORY/blob/main/scripts/openidea/patch.sh) applied:"
             echo "- in-app updater disabled; update with \`brew upgrade\`"
@@ -911,5 +972,5 @@ jobs:
         run: |
           set -euo pipefail
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
-            --jq '.artifacts[] | select(.name != "vet-report" and .name != "egress") | .id' |
+            --jq '.artifacts[] | select(.name != "vet-report" and .name != "egress" and .name != "binary-hosts") | .id' |
             while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"; done
