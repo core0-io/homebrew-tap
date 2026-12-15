@@ -180,17 +180,39 @@ def destinations(path, line, allow):
     return hits
 
 
+def _rdap_get(url):
+    req = urllib.request.Request(url, headers={
+        "Accept": "application/rdap+json, application/json", "User-Agent": "homebrew-tap-vet (https://github.com/core0-io/homebrew-tap)"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.load(r)
+
+
+def _rdap_servers(ip):
+    """The regional registry's RDAP base URLs for an address, from IANA's bootstrap file."""
+    addr = ipaddress.ip_address(ip)
+    boot = _rdap_get(f"https://data.iana.org/rdap/ipv{addr.version}.json")
+    for prefixes, urls in boot["services"]:
+        if any(addr in ipaddress.ip_network(p) for p in prefixes):
+            return [u.rstrip("/") for u in urls if u.startswith("https")]
+    return []
+
+
 def rdap_owner(ip):
-    """Who holds an IP address and where, from RDAP (rdap.org forwards to the regional registry)."""
+    """Who holds an IP address and where, from RDAP: the regional registry IANA names, then rdap.org."""
+    errors = []
     try:
-        req = urllib.request.Request(f"https://rdap.org/ip/{ip}", headers={
-            "Accept": "application/rdap+json", "User-Agent": "homebrew-tap-vet (https://github.com/core0-io/homebrew-tap)"})
-        with urllib.request.urlopen(req, timeout=20) as r:
-            d = json.load(r)
-    except Exception as e:  # noqa: BLE001 - the lookup informs the reviewer; the finding holds regardless
-        return f"RDAP lookup failed: {e}"
-    descr = next((r["description"][0] for r in d.get("remarks", []) if r.get("description")), "")
-    return ", ".join(p for p in (d.get("name"), descr, d.get("country")) if p) or "unknown"
+        urls = [f"{base}/ip/{ip}" for base in _rdap_servers(ip)]
+    except Exception as e:  # noqa: BLE001
+        urls, errors = [], [f"IANA bootstrap: {e}"]
+    for url in urls + [f"https://rdap.org/ip/{ip}"]:
+        for _ in range(2):
+            try:
+                d = _rdap_get(url)
+                descr = next((r["description"][0] for r in d.get("remarks", []) if r.get("description")), "")
+                return ", ".join(p for p in (d.get("name"), descr, d.get("country")) if p) or "unknown"
+            except Exception as e:  # noqa: BLE001 - the lookup informs the reviewer; the finding holds regardless
+                errors.append(f"{url.split('/')[2]}: {e}")
+    return "RDAP lookup failed (" + "; ".join(errors[-3:]) + ")"
 
 
 def scan_line(path, line, allow):
