@@ -190,7 +190,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/lock-updates"
           cp vet/lock-updates.patch vet/lock-updates.md "$RUNNER_TEMP/lock-updates/"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with: { name: lock-updates, path: "${{ runner.temp }}/lock-updates/", if-no-files-found: error }
+        with: { name: lock-updates, path: "${{ runner.temp }}/lock-updates/", if-no-files-found: error, retention-days: 30 }
       - name: Extra plugins
         id: extras
         env:
@@ -233,7 +233,7 @@ jobs:
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
-        with: { name: vet-report, path: vet/, if-no-files-found: error }
+        with: { name: vet-report, path: vet/, if-no-files-found: error, retention-days: 30 }
 
   # Holds everything after the vet until someone with access to the openidea-vet environment
   # reads the vet summary and approves the run.
@@ -379,7 +379,7 @@ jobs:
           done
           ls -la "$out"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with: { name: plugins-unsigned, path: plugins-unsigned/, if-no-files-found: error }
+        with: { name: plugins-unsigned, path: plugins-unsigned/, if-no-files-found: error, retention-days: 3 }
 
   # Signs the plugins on a fresh runner that runs nothing built from upstream: the packages are
   # read as data and the digest recomputed (sign_plugins.py, standard library and openssl only).
@@ -410,7 +410,7 @@ jobs:
             "${publishers[@]}"
           python3 -I scripts/openidea/sign_plugins.py --selftest plugins-dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with: { name: plugins, path: plugins-dist/, if-no-files-found: error }
+        with: { name: plugins, path: plugins-dist/, if-no-files-found: error, retention-days: 3 }
 
   # The helper jars upstream commits pre-built under java/ and embeds in the app and the server
   # (include_bytes!), rebuilt from source: six with upstream's own build.py, plus the patched
@@ -470,7 +470,7 @@ jobs:
           tap/scripts/openidea/reuse-java-helpers.sh manifest upstream helpers "openidea-v$VERSION"
       - run: cat helpers/report.md helpers/report-lombok.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with: { name: java-helpers, path: helpers/, if-no-files-found: error }
+        with: { name: java-helpers, path: helpers/, if-no-files-found: error, retention-days: 3 }
 
   # openidea-server, which the app installs on remote hosts for remote development (SSH, dev
   # containers). Only with build_servers / OPENIDEA_BUILD_SERVERS.
@@ -529,7 +529,7 @@ jobs:
           gzip -9 -n -c "target/$TARGET/release/openidea-server" > "../server-dist/$ASSET"
           (cd ../server-dist && shasum -a 256 "$ASSET" > "$ASSET.sha256")
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with: { name: "server-${{ matrix.os }}-${{ matrix.arch }}", path: server-dist/, if-no-files-found: error }
+        with: { name: "server-${{ matrix.os }}-${{ matrix.arch }}", path: server-dist/, if-no-files-found: error, retention-days: 3 }
 
   # Signs the servers with our key (the app checks them against it). Only this job sees the key.
   sign-servers:
@@ -570,7 +570,7 @@ jobs:
           done
           ls -la server-dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with: { name: servers, path: server-dist/, if-no-files-found: error }
+        with: { name: servers, path: server-dist/, if-no-files-found: error, retention-days: 3 }
 
   app:
     name: App (macOS arm64)
@@ -667,7 +667,7 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent "$APP" "app-dist/$asset"
           echo "sha256=$(shasum -a 256 "app-dist/$asset" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with: { name: app, path: app-dist/, if-no-files-found: error }
+        with: { name: app, path: app-dist/, if-no-files-found: error, retention-days: 3 }
 
   # Developer ID signing and notarization, on a fresh runner that runs nothing built from
   # upstream (scripts/apple/sign-app.sh). Until the Apple secrets exist the ad-hoc app passes through.
@@ -724,7 +724,7 @@ jobs:
       - id: out
         run: echo "sha256=$(shasum -a 256 app-dist/OpenIDEA_*.zip | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with: { name: app-release, path: app-dist/, if-no-files-found: error }
+        with: { name: app-release, path: app-dist/, if-no-files-found: error, retention-days: 3 }
 
   # Runs the app we're about to publish and fails on any connection off the runtime allowlist
   # (scripts/openidea/egress-check.sh): a backstop for what the source vet can't see.
@@ -745,7 +745,7 @@ jobs:
         run: '[ ! -f egress/egress.md ] || cat egress/egress.md >> "$GITHUB_STEP_SUMMARY"'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
-        with: { name: egress, path: egress/ }
+        with: { name: egress, path: egress/, retention-days: 14 }
 
   publish:
     name: Release and update cask
