@@ -38,9 +38,9 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: openidea
-  cancel-in-progress: false
+# No workflow-wide queue: one run waiting for review would hold back every later one. Instead a
+# run that vets cancels older runs still waiting for review (a newer release supersedes them),
+# runs already approved build on, and publishing goes one at a time (the publish job).
 
 env:
   UPSTREAM: l0ng-ai/openidea
@@ -51,6 +51,9 @@ jobs:
   check:
     name: Check upstream
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write # cancel superseded runs
     outputs:
       build: ${{ steps.check.outputs.build }}
       vet: ${{ steps.check.outputs.vet }}
@@ -127,6 +130,18 @@ jobs:
             # Extra plugins (extra-plugins.txt), each resolved to the commit vetted and built.
             echo "extras=$(scripts/openidea/extra-plugins.sh resolve)"
           } >> "$GITHUB_OUTPUT"
+      # Older runs still waiting for review are moot once a newer run vets: nobody approved them,
+      # and this run covers the latest release. Approved runs (building) are left to finish.
+      - name: Cancel superseded runs awaiting review
+        if: steps.check.outputs.vet == 'true'
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/openidea.yml/runs?status=waiting&per_page=100" \
+            --jq ".workflow_runs[] | select(.id < $GITHUB_RUN_ID) | \"\\(.id) #\\(.run_number)\"" |
+            while read -r id number; do
+              echo "::notice::cancelling run $number: superseded before it was reviewed"
+              gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$id/cancel" >/dev/null
+            done
 
   # Vets upstream source before anything is built. Runs none of upstream's code: git reads it
   # as data, and the scanners are ours (scripts/openidea/vet*.{py,sh}) or pinned (osv-scanner).
@@ -756,6 +771,10 @@ jobs:
       needs.java-helpers.result == 'success' && needs.sign-plugins.result == 'success' && needs.sign-app.result == 'success' && needs.egress.result == 'success' &&
       (needs.sign-servers.result == 'success' || (needs.sign-servers.result == 'skipped' && needs.check.outputs.servers != 'true'))
     runs-on: ubuntu-latest
+    # One release at a time; a queued one waits rather than being dropped.
+    concurrency:
+      group: openidea-publish
+      cancel-in-progress: false
     permissions:
       contents: write
       id-token: write
@@ -869,13 +888,23 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git pull --rebase origin main
-          scripts/openidea/render-cask.sh "$VERSION" "$SHA256" "$NOTARIZED" > Casks/openidea.rb
-          jq --arg v "$VERSION" --arg t "$TAG" --arg s "$SHA" \
-            --argjson e "$EXTRAS" \
-            '.openidea.version = $v | .openidea.commits[$t] = $s | .openidea.vetted = $s
-             | reduce $e[] as $x (.; .openidea.extra_plugins[$x.repo].vetted = $x.commit)' versions.json > v.tmp && mv v.tmp versions.json
-          git add Casks/openidea.rb versions.json
-          git commit -m "chore(openidea): release $VERSION from upstream ${SHA:0:12} [skip actions]"
+          # An older approved run finishing after a newer one: its release stands, the cask doesn't go back.
+          current="$(jq -r '.openidea.version // ""' versions.json)"
+          if [ -n "$current" ] && [ "$current" != "$VERSION" ] &&
+             [ "$(printf '%s\n%s\n' "$current" "$VERSION" | sort -V | tail -1)" = "$current" ]; then
+            echo "::warning::the cask is already at $current, newer than $VERSION: it stays there"
+            jq --arg t "$TAG" --arg s "$SHA" '.openidea.commits[$t] = $s' versions.json > v.tmp && mv v.tmp versions.json
+            git add versions.json
+            git commit -m "chore(openidea): record release $VERSION from upstream ${SHA:0:12} [skip actions]"
+          else
+            scripts/openidea/render-cask.sh "$VERSION" "$SHA256" "$NOTARIZED" > Casks/openidea.rb
+            jq --arg v "$VERSION" --arg t "$TAG" --arg s "$SHA" \
+              --argjson e "$EXTRAS" \
+              '.openidea.version = $v | .openidea.commits[$t] = $s | .openidea.vetted = $s
+               | reduce $e[] as $x (.; .openidea.extra_plugins[$x.repo].vetted = $x.commit)' versions.json > v.tmp && mv v.tmp versions.json
+            git add Casks/openidea.rb versions.json
+            git commit -m "chore(openidea): release $VERSION from upstream ${SHA:0:12} [skip actions]"
+          fi
           git push origin HEAD:main
       # Everything built is now in the release; the reports stay with the run (the notes link vet-report).
       - name: Delete build artifacts
