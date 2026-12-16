@@ -97,9 +97,10 @@ class Blake3:
 
 
 def digest(files):
-    """ide-extension's package_hash: BLAKE3 over sorted relative paths and contents."""
+    """ide-extension's package_hash: BLAKE3 over relative paths and contents, sorted the way Rust
+    sorts PathBufs: component by component (`settings/x` before `settings-preview.json`)."""
     h = Blake3()
-    for name in sorted(files):
+    for name in sorted(files, key=lambda n: n.split("/")):
         h.update(name.encode() + b"\0").update(files[name]).update(b"\0")
     return h.hexdigest()
 
