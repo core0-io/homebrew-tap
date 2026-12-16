@@ -199,8 +199,14 @@ def git(repo, *args, check=True):
     return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
 
 
+ALL_LOCKFILES = False  # --all-lockfiles: a plugin repository, where any folder may hold one
+NOT_BUILT = re.compile(r"(^|/)(tests?|fixtures|examples|e2e|benches|docs?)/")
+
+
 def lockfiles(repo, rev):
     names = git(repo, "ls-tree", "-r", "--name-only", rev).splitlines()
+    if ALL_LOCKFILES:
+        return sorted(n for n in names if n.rsplit("/", 1)[-1] in ("Cargo.lock", "pnpm-lock.yaml") and not NOT_BUILT.search(n))
     return sorted(n for n in names if any(fnmatch.fnmatchcase(n, p) and n.count("/") == p.count("/") for p in LOCKFILES))
 
 
@@ -357,7 +363,10 @@ def main():
     ap.add_argument("--config", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--sdk-git", help="a git source the build replaces with the vetted upstream SDK")
+    ap.add_argument("--all-lockfiles", action="store_true", help="every Cargo.lock and pnpm-lock.yaml outside tests and examples")
     a = ap.parse_args()
+    global ALL_LOCKFILES
+    ALL_LOCKFILES = a.all_lockfiles
     sdk_git = (a.sdk_git or "").rstrip("/").removesuffix(".git")
     a.out.mkdir(parents=True, exist_ok=True)
     known_forks = load_forks(a.config / "git-deps.txt")

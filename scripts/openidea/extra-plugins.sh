@@ -68,9 +68,9 @@ vet)
     git -C "$src" -c advice.detachedHead=false checkout -q "$commit"
     python3 -I "$here/vet.py" --repo "$src" --head "$commit" ${base:+--base "$base"} --config "$here/vet" --out "$o" >/dev/null
     python3 -I "$here/vet_supply.py" --repo "$src" --head "$commit" ${base:+--base "$base"} --config "$here/vet" --out "$o" \
-      --sdk-git "$UPSTREAM_GIT" >/dev/null
+      --sdk-git "$UPSTREAM_GIT" --all-lockfiles >/dev/null
     code=0
-    "$here/vet-deps.sh" "$osv" "$src" "$o" >/dev/null || code=$?
+    ALL_LOCKFILES=1 "$here/vet-deps.sh" "$osv" "$src" "$o" >/dev/null || code=$?
     case "$code" in 0 | 10 | 20) ;; *) exit "$code" ;; esac
     [ "$code" -le "$deps" ] || deps="$code"
     n="$(jq .holding "$o/findings.json")" s="$(jq '.findings | length' "$o/supply.json")"

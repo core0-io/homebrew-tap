@@ -16,9 +16,22 @@ out="${3:?output dir}"
 accepted="$(dirname "$0")/vet/accepted-advisories.txt"
 mkdir -p "$out"
 
+# ALL_LOCKFILES=1 (a plugin repository): every Cargo.lock and pnpm-lock.yaml outside tests and
+# examples, and none at all means no dependencies (a theme) rather than an error.
 args=()
-while read -r f; do args+=(-L "$up/$f"); done < <(git -C "$up" ls-files Cargo.lock pnpm-lock.yaml \
-  'plugins/official/*/Cargo.lock' 'plugins/official/*/web-src/pnpm-lock.yaml' 'sdk/**/Cargo.lock' | sort -u)
+if [ "${ALL_LOCKFILES:-}" = 1 ]; then
+  while read -r f; do args+=(-L "$up/$f"); done < <(git -C "$up" ls-files '*Cargo.lock' '*pnpm-lock.yaml' 'Cargo.lock' 'pnpm-lock.yaml' |
+    grep -Ev '(^|/)(tests?|fixtures|examples|e2e|benches|docs?)/' | sort -u)
+  if [ "${#args[@]}" = 0 ]; then
+    echo '[]' > "$out/deps.json"
+    printf '## Dependencies (OSV)\n\nNo lockfiles: no dependencies to check.\n' > "$out/deps.md"
+    cat "$out/deps.md"
+    exit 0
+  fi
+else
+  while read -r f; do args+=(-L "$up/$f"); done < <(git -C "$up" ls-files Cargo.lock pnpm-lock.yaml \
+    'plugins/official/*/Cargo.lock' 'plugins/official/*/web-src/pnpm-lock.yaml' 'sdk/**/Cargo.lock' | sort -u)
+fi
 [ "${#args[@]}" -gt 0 ] || { echo "no lockfiles found" >&2; exit 1; }
 # osv-scanner exits 1 when it finds anything; only >1 is an error.
 "$osv" scan source --format json "${args[@]}" > "$out/osv.json" 2> "$out/osv.log" || [ $? -eq 1 ]
