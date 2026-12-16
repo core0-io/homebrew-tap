@@ -103,7 +103,10 @@ fetch)
     rm -rf "$dest" && mkdir -p "$(dirname "$dest")"
     if [ ! -f "$src/${sub:+$sub/}plugin.toml" ]; then leave_out "no plugin.toml in ${sub:-the repository root}"; continue; fi
     cp -R "$src/${sub:+$sub/}." "$dest"
-    rm -rf "$src" "$dest/.git" "$dest/dist" "$dest/target" "$dest/web" "$dest/node_modules"
+    rm -rf "$src" "$dest/.git" "$dest/dist" "$dest/target" "$dest/node_modules"
+    # A web page built from web-src/ is rebuilt here; a committed web/ without one is the source
+    # itself (vetted like the rest of the repository) and stays.
+    [ ! -f "$dest/web-src/package.json" ] || rm -rf "$dest/web"
     if [ -f "$dest/Cargo.toml" ]; then
       # Only the dependency versions the vet saw: a component needs its own lockfile.
       [ -f "$dest/Cargo.lock" ] || { leave_out "no Cargo.lock next to its Cargo.toml (a workspace member?)"; continue; }

@@ -50,9 +50,11 @@ aritti.ideolog
 fsk.rainbow-yaml-keys
 wisonlau.rainbow-csv
 igallart.markdown-formatter
-haiyoucuv.mermaid-studio
 pihentagy.asciidoc
-io.github.barrywang.ittools
+
+# Not included after review: io.github.barrywang.ittools ships web/app.js, a 3.6 MB minified bundle
+# built by its own script (we can't rebuild or meaningfully review it); haiyoucuv.mermaid-studio
+# builds its web page with bun, which plugins/build.sh doesn't support (it would be left out anyway).
 
 # Editing aids (brackets and scope for Lisp/Clojure; text tools)
 hwajin.rainbow-things
