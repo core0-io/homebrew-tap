@@ -264,7 +264,8 @@ jobs:
     needs: [check, vet]
     if: needs.vet.outputs.needs_approval == 'true'
     runs-on: ubuntu-latest
-    environment: openidea-vet
+    # An approval gate, not a deployment: no deployment record (required reviewers still apply).
+    environment: { name: openidea-vet, deployment: false }
     steps:
       - env:
           SUMMARY: ${{ needs.vet.outputs.summary }}
@@ -835,7 +836,8 @@ jobs:
     needs: [binary-hosts]
     if: "!cancelled() && needs.binary-hosts.result == 'success' && needs.binary-hosts.outputs.new != '0'"
     runs-on: ubuntu-latest
-    environment: openidea-vet
+    # An approval gate, not a deployment: no deployment record (required reviewers still apply).
+    environment: { name: openidea-vet, deployment: false }
     steps:
       - env:
           NEW: ${{ needs.binary-hosts.outputs.new }}
