@@ -46,6 +46,10 @@ def clean_host(raw):
         return host.strip("[]")
     if vet.IPV4.fullmatch(host):
         return host
+    # An IP address with the next packed string run into it: `1.2.3.4OpenIDEA relay` -> `1.2.3.4`.
+    if m := re.match(r"(\d{1,3}(?:\.\d{1,3}){3})(?![\d])", host):
+        if vet.IPV4.fullmatch(m.group(1)):
+            return m.group(1)
     labels = [l for l in host.split(".") if l]
     while labels and not (labels[-1].isalpha() and (len(labels[-1]) == 2 or labels[-1] in GTLDS)):
         labels.pop()
