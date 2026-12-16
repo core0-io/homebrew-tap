@@ -64,22 +64,34 @@ package whose fix is flagged stays at upstream's version and the rest are checke
 ([`lock-fallback.sh`](../scripts/openidea/lock-fallback.sh)); a build that fails with them is
 redone with upstream's lockfiles. The vet summary and the release notes list what moved.
 
-## Extra plugins
+## Plugins
 
-Besides the official plugins, each release builds the plugins listed in
-[`scripts/openidea/extra-plugins.txt`](../scripts/openidea/extra-plugins.txt) (now
-[dekelpilli/open-elliptic](https://github.com/dekelpilli/open-elliptic), a Clojure plugin). For each:
-- the check job resolves its branch to a commit, and the vet and the build both use that commit;
+Upstream removed its official plugins in 0.1.60 (they were examples, not maintained products);
+plugins now live in their authors' repositories and are listed in the community registry
+[l0ng-ai/openidea-plugins](https://github.com/l0ng-ai/openidea-plugins). We don't offer that
+registry. Each release builds two lists instead:
+- [`extra-plugins.txt`](../scripts/openidea/extra-plugins.txt): repositories we follow at a branch
+  ([dekelpilli/open-elliptic](https://github.com/dekelpilli/open-elliptic), a Clojure plugin);
+- [`marketplace-plugins.txt`](../scripts/openidea/marketplace-plugins.txt): registry plugins we
+  chose (themes, icon themes, generic file formats, editing aids, and tools for Rust, Go and npm;
+  nothing framework-specific, nothing aimed at services in mainland China). For each id,
+  [`marketplace.py`](../scripts/openidea/marketplace.py) takes the newest version the registry
+  lists, the release tag in the author's repository it was built from, and the folder holding it.
+
+For every plugin:
+- the check job resolves it to a commit, and the vet and the build both use that commit;
 - the vet runs the same checks as upstream on what changed since the commit last approved
-  (`versions.json` → `.openidea.extra_plugins`): the pattern scan, OSV and the supply-chain check.
-  Its first vet covers the whole plugin and always needs approval;
-- it's built against the SDK of the vetted upstream commit, whatever SDK version it pins;
+  (`versions.json` → `.openidea.extra_plugins`, by repository or plugin id): the pattern scan, OSV
+  and the supply-chain check. Its first vet covers the whole repository and always needs approval;
+  plugins sharing a repository and commit are vetted once;
+- it's built against the SDK of the vetted upstream commit, from its own lockfile (one without a
+  `Cargo.lock`, or whose web page has no `pnpm-lock.yaml`, is left out);
 - it's signed with our key under its own publisher id (the prefix of its plugin id), in the
   same isolated signing job.
 
-A plugin that doesn't build against a new upstream SDK is left out of that release with a
-warning, so the IDE update still ships. A new plugin commit ships with the next upstream release,
-or straight away with a `force` rebuild.
+A plugin that can't be resolved or doesn't build against a new upstream SDK is left out of that
+release with a warning, so the IDE update still ships; the release notes list what's in. A new
+plugin version ships with the next upstream release, or straight away with a `force` rebuild.
 
 ## Vetting the source
 

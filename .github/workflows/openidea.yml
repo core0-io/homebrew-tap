@@ -287,7 +287,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           jq --arg s "$SHA" --argjson e "$EXTRAS" \
-            '.openidea.vetted = $s | reduce $e[] as $x (.; .openidea.extra_plugins[$x.repo].vetted = $x.commit)' \
+            '.openidea.vetted = $s | reduce $e[] as $x (.; .openidea.extra_plugins[$x.key // $x.repo].vetted = $x.commit)' \
             versions.json > v.tmp && mv v.tmp versions.json
           git add versions.json
           git commit -m "chore(openidea): vet upstream $TAG (${SHA:0:12}) as the baseline [skip actions]"
@@ -298,7 +298,7 @@ jobs:
   # Community plugins are not offered, apart from the vetted extra plugins (extra-plugins.txt),
   # built at the commit the vet covered and against this commit's SDK.
   plugins:
-    name: Official plugins
+    name: Plugins
     needs: [check, vet, approve]
     if: >-
       !cancelled() && needs.check.outputs.build == 'true' && needs.vet.result == 'success' &&
@@ -384,10 +384,11 @@ jobs:
             mkdir -p "$by/$publisher"
             "$tool" pack "$dir" --key "$key" --publisher "$publisher" --out "$by/$publisher/$id-$version.oiplugin"
           done
-          names="$(tap/scripts/openidea/extra-plugins.sh publishers | paste - - | cut -f2)"
-          for publisher_dir in "$by/openidea" "$by"/*; do
+          names="$(tap/scripts/openidea/extra-plugins.sh publishers "$RUNNER_TEMP/extras.json" | paste - - | cut -f2)"
+          [ -d "$by" ] || { echo "::error::no plugins to release"; exit 1; }
+          for publisher_dir in "$by"/*/; do
+            publisher_dir="${publisher_dir%/}"
             publisher="$(basename "$publisher_dir")"
-            [ "$publisher" != openidea ] || [ ! -f "$out/plugins-index.json" ] || continue
             name="$(sed -n "s/^$publisher=//p" <<< "$names")"
             [ -n "$name" ] || { echo "::error::plugin publisher $publisher is not in extra-plugins.txt"; exit 1; }
             "$tool" index "$publisher_dir" --publisher "$publisher" --name "$name" --key "$key" \
@@ -408,6 +409,7 @@ jobs:
     timeout-minutes: 20
     env:
       VERSION: ${{ needs.check.outputs.version }}
+      EXTRAS: ${{ needs.check.outputs.extras }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -420,7 +422,8 @@ jobs:
           key="$RUNNER_TEMP/openidea.key"
           (umask 077 && printf '%s' "$SIGNING_KEY" > "$key")
           trap 'rm -f "$key"' EXIT
-          mapfile -t publishers < <(scripts/openidea/extra-plugins.sh publishers)
+          printf '%s' "$EXTRAS" > "$RUNNER_TEMP/extras.json"
+          mapfile -t publishers < <(scripts/openidea/extra-plugins.sh publishers "$RUNNER_TEMP/extras.json")
           python3 -I scripts/openidea/sign_plugins.py --in "$RUNNER_TEMP/unsigned" --out plugins-dist --key "$key" \
             --public "$(jq -r .openidea.plugin_key versions.json)" \
             --download-base "https://github.com/$GITHUB_REPOSITORY/releases/download/openidea-v$VERSION" \
@@ -920,7 +923,7 @@ jobs:
             echo
             echo "Everything here was compiled from that commit with [scripts/openidea/patch.sh](https://github.com/$GITHUB_REPOSITORY/blob/main/scripts/openidea/patch.sh) applied:"
             echo "- in-app updater disabled; update with \`brew upgrade\`"
-            echo "- plugin marketplace: the official plugins below, compiled from source and signed with our key (no community plugins)"
+            echo "- plugin marketplace: only the plugins listed below, built from source, vetted and signed with our key (not upstream's community index)"
             if [ "$SERVERS" = true ]; then
               echo "- remote development: the \`openidea-server\` builds below, signed with our key"
             else
@@ -932,13 +935,19 @@ jobs:
                        sed -n '/^| Lockfile/,/^$/p' locks/lock-updates.md; echo ;;
               upstream-fallback) echo "- dependency fixes: the app didn't build with them, so it uses upstream's lockfiles" ;;
             esac
-            jq -r '.[] | "\(.repo) \(.commit) \(.publisher)"' <<< "$EXTRAS" | while read -r repo commit publisher; do
-              if compgen -G "dist/$publisher.*.oiplugin" >/dev/null; then
-                echo "- extra plugin [\`$repo\`](https://github.com/$repo/tree/$commit) at \`${commit:0:12}\`, vetted, built from source and signed with our key"
-              else
-                echo "- extra plugin \`$repo\`: **not in this release** (it didn't build against this SDK; see the build run)"
-              fi
-            done
+            echo "- plugins: upstream ships no official plugins since 0.1.60; these are built from their authors' source at the commit vetted, against this release's SDK, and signed with our key:"
+            echo
+            echo "  | Plugin | Source | In this release |"
+            echo "  |---|---|---|"
+            jq -r '.[] | [(if .id != "" then .id else .repo end), .repo, .commit, (.ref // ""), .publisher, .id] | @tsv' <<< "$EXTRAS" |
+              while IFS=$'\t' read -r label repo commit ref publisher id; do
+                pattern="dist/$publisher.*.oiplugin"
+                [ -z "$id" ] || pattern="dist/$id-*.oiplugin"
+                state="yes"
+                compgen -G "$pattern" >/dev/null || state="**no** (didn't build; see the build run)"
+                echo "  | \`$label\` | [\`$repo\`](https://github.com/$repo/tree/$commit) ${ref:+$ref }\`${commit:0:12}\` | $state |"
+              done
+            echo
             echo "- the helper jars upstream commits pre-built (embedded in the app and server), rebuilt from source:"
             echo
             cat helpers/report.md
@@ -980,7 +989,7 @@ jobs:
             jq --arg v "$VERSION" --arg t "$TAG" --arg s "$SHA" \
               --argjson e "$EXTRAS" \
               '.openidea.version = $v | .openidea.commits[$t] = $s | .openidea.vetted = $s
-               | reduce $e[] as $x (.; .openidea.extra_plugins[$x.repo].vetted = $x.commit)' versions.json > v.tmp && mv v.tmp versions.json
+               | reduce $e[] as $x (.; .openidea.extra_plugins[$x.key // $x.repo].vetted = $x.commit)' versions.json > v.tmp && mv v.tmp versions.json
             git add Casks/openidea.rb versions.json
             git commit -m "chore(openidea): release $VERSION from upstream ${SHA:0:12} [skip actions]"
           fi

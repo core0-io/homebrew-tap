@@ -1,0 +1,69 @@
+# Plugins from upstream's community registry (github.com/l0ng-ai/openidea-plugins) that we build
+# from source, vet like upstream, and sign with our key as their publisher. One plugin id per line.
+# Each is built from the release tag of the newest version the registry lists, at the time of the
+# OpenIDEA build; a plugin whose tag can't be found, or that doesn't build, is left out with a
+# warning. Its first vet covers the whole repository and is approved by a person; later releases
+# are reviewed as diffs from the commit last approved (versions.json .openidea.extra_plugins).
+#
+# Chosen for (2026-12-16): themes and icons, generic file formats, editing aids useful for
+# Clojure/Lisp. Left out on purpose: framework-specific (Spring, Quarkus, MyBatis, iOS, dev
+# containers), anything that runs programs or uses the network unless essential, and tools aimed at
+# services or users in mainland China (Chinese finance and translation APIs, Alibaba, YAPI, ...),
+# which includes everything whose description is only in Chinese.
+
+# Colour themes (data only: no code, no capabilities)
+boenkkk.monokai-flat-fancy
+d2a8k3u.carrot
+deussixik.material-theme
+ffgenius.one-dark-pro-theme
+fforfachriza.github-theme
+fgbg.mori
+haohaaaa.bluloco-light
+huanglininn.nebula-aura
+i-zhirov.gruvbox-theme
+jaw52.catppuccin-theme
+journeybyte.dracula-theme
+kohath.kiln-theme
+lanfunoe.dark-plus
+longafter.islands-darcula
+mi.ayu
+mrboombastic.night-owl
+myrqv0x.blackwire
+myrqv0x.tokyo-night
+myrrr.atom-one-themes
+quenzvezda.eclipse-dark-theme
+rhombicdodecahedron.doppler
+shamork.openidea-vs-theme
+winc.themes
+xcode-dark.theme
+
+# File icon themes (data only)
+jaw52.catppuccin-icons
+journeybyte.material-icon-theme
+mrboombastic.atom-material-icons
+
+# File formats: highlighting, inspections, formatting (no processes, no network)
+aritti.dotenv
+aritti.ignore
+aritti.properties
+aritti.ideolog
+fsk.rainbow-yaml-keys
+wisonlau.rainbow-csv
+igallart.markdown-formatter
+haiyoucuv.mermaid-studio
+pihentagy.asciidoc
+io.github.barrywang.ittools
+
+# Editing aids (brackets and scope for Lisp/Clojure; text tools)
+hwajin.rainbow-things
+inf1mum.scope-highlight
+bertyhell.string-manipulation
+suncall.oi.camelcase
+
+# Languages we use: Rust, Go, Node.js/JavaScript/npm (no C#/.NET, PHP, Java frameworks, ...)
+zaojiaoci.cargo-guard
+allen.goto-interface
+xirf.go-memory-visualizer
+fjb-za.npm-versions
+fjb-za.prettier
+aritti.dependency-audit
