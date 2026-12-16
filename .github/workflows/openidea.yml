@@ -202,10 +202,6 @@ jobs:
         run: |
           set -euo pipefail
           scripts/openidea/vet-fixes.sh "$RUNNER_TEMP/up" "$RUNNER_TEMP/osv-scanner" vet
-          mkdir -p "$RUNNER_TEMP/lock-updates"
-          cp vet/lock-updates.patch vet/lock-updates.md "$RUNNER_TEMP/lock-updates/"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with: { name: lock-updates, path: "${{ runner.temp }}/lock-updates/", if-no-files-found: error, retention-days: 30 }
       - name: Extra plugins
         id: extras
         env:
@@ -216,6 +212,15 @@ jobs:
           read -r holding code < <(scripts/openidea/extra-plugins.sh vet "$RUNNER_TEMP/extras.json" "$RUNNER_TEMP/osv-scanner" vet)
           echo "holding=$holding" >> "$GITHUB_OUTPUT"
           echo "code=$code" >> "$GITHUB_OUTPUT"
+      # Upstream's dependency fixes, and each plugin's (plugins/<dir>.patch), for the builds.
+      - name: Collect dependency fixes
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/lock-updates/plugins"
+          cp vet/lock-updates.patch vet/lock-updates.md "$RUNNER_TEMP/lock-updates/"
+          cp vet/plugin-locks/*.patch "$RUNNER_TEMP/lock-updates/plugins/" 2>/dev/null || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: lock-updates, path: "${{ runner.temp }}/lock-updates/", if-no-files-found: error, retention-days: 30 }
       - name: Decide
         id: decide
         env:
@@ -355,14 +360,9 @@ jobs:
           set -euo pipefail
           printf '%s' "$EXTRAS" > "$RUNNER_TEMP/extras.json"
           tap/scripts/openidea/extra-plugins.sh fetch "$RUNNER_TEMP/extras.json" upstream
-          # One that doesn't build against this SDK is left out of the release, not fatal.
-          for dir in upstream/plugins/extra/*/; do
-            [ -d "$dir" ] || continue
-            if ! upstream/plugins/build.sh "$(tap/scripts/openidea/extra-plugins.sh dir "$dir")"; then
-              echo "::warning::$(basename "$dir") doesn't build against this upstream SDK; it is left out of this release"
-              rm -rf "$dir"
-            fi
-          done
+          # With the vet's dependency fixes to each plugin's lockfiles, else its own; one that
+          # doesn't build either way is left out of the release, not fatal.
+          tap/scripts/openidea/extra-plugins.sh build upstream "$RUNNER_TEMP/locks/plugins"
       - name: Pack and index (throwaway key)
         run: |
           set -euo pipefail

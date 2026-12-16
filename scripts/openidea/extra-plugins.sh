@@ -14,10 +14,15 @@
 #   extra-plugins.sh resolve                    JSON list: key, id, repo, ref, commit, vetted,
 #                                               publisher, name, dir, subdir
 #   extra-plugins.sh vet <extras-json> <osv-scanner> <out>
-#       writes <out>/extra/<dir>/… and <out>/extra.md; prints "<holding> <deps-code>"
+#       writes <out>/extra/<dir>/… and <out>/extra.md, and the dependency fixes to each plugin's
+#       lockfiles as <out>/plugin-locks/<dir>.patch (like upstream's: vet-fixes.sh); prints
+#       "<holding> <deps-code>"
 #   extra-plugins.sh fetch <extras-json> <upstream-dir>
 #       puts each repository at plugins/extra/<dir> (the plugin's folder in it: .plugin-dir),
 #       building against the upstream checkout's SDK
+#   extra-plugins.sh build <upstream-dir> [<plugin-locks>]
+#       builds each fetched plugin with its dependency fixes, again with its own lockfiles if that
+#       fails, and leaves out one that doesn't build either way
 #   extra-plugins.sh dir <plugins/extra/<dir>>  prints the plugin's folder
 #   extra-plugins.sh publishers [<extras-json>] --publisher arguments for sign_plugins.py
 set -euo pipefail
@@ -31,7 +36,7 @@ entries() { grep -v '^\s*#' "$list" | awk 'NF >= 4'; }
 # An empty repository for <commit>'s object format (SHA-1, or SHA-256 for 64-digit ids).
 init_for() { git init -q --object-format="$([ "${#2}" = 64 ] && echo sha256 || echo sha1)" "$1"; }
 
-case "${1:?resolve|vet|fetch|publishers}" in
+case "${1:?resolve|vet|fetch|build|dir|publishers}" in
 resolve)
   {
     entries | while read -r repo ref publisher name; do
@@ -51,7 +56,8 @@ resolve)
 vet)
   extras="${2:?extras json}" osv="${3:?osv-scanner}" out="${4:?out dir}"
   holding=0 deps=0
-  declare -A seen=()
+  declare -A seen=() seen_dir=()
+  mkdir -p "$out/plugin-locks"
   echo "## Extra plugins" > "$out/extra.md"
   while read -r e; do
     repo="$(jq -r .repo <<< "$e")" commit="$(jq -r .commit <<< "$e")" dir="$(jq -r .dir <<< "$e")"
@@ -59,9 +65,10 @@ vet)
     # Several registry plugins can share one repository and commit: vet it once.
     if [ -n "${seen["$repo $commit $base"]:-}" ]; then
       printf '\n### %s: same repository and commit as %s, vetted above\n' "$label" "${seen["$repo $commit $base"]}" >> "$out/extra.md"
+      cp "$out/plugin-locks/${seen_dir["$repo $commit $base"]}.patch" "$out/plugin-locks/$dir.patch"
       continue
     fi
-    seen["$repo $commit $base"]="$label"
+    seen["$repo $commit $base"]="$label" seen_dir["$repo $commit $base"]="$dir"
     src="$(mktemp -d)" o="$out/extra/$dir"
     mkdir -p "$o"
     init_for "$src" "$commit"
@@ -74,6 +81,14 @@ vet)
     ALL_LOCKFILES=1 "$here/vet-deps.sh" "$osv" "$src" "$o" >/dev/null || code=$?
     case "$code" in 0 | 10 | 20) ;; *) exit "$code" ;; esac
     [ "$code" -le "$deps" ] || deps="$code"
+    # Advisories with a fix in range: lockfile-only updates, checked like any upgrade, the same as
+    # upstream's. The build falls back to the plugin's own lockfiles if it fails with them.
+    if ! SHA="$commit" ALL_LOCKFILES=1 "$here/vet-fixes.sh" "$src" "$osv" "$o" >/dev/null; then
+      echo "::warning::$label: the dependency fixes failed; it is built with its own lockfiles"
+      : > "$o/lock-updates.patch"
+      printf '## Dependency fixes beyond upstream\n\nNone: working them out failed (see the vet log).\n' > "$o/lock-updates.md"
+    fi
+    cp "$o/lock-updates.patch" "$out/plugin-locks/$dir.patch"
     n="$(jq .holding "$o/findings.json")" s="$(jq '.findings | length' "$o/supply.json")"
     holding=$((holding + n + s))
     # A plugin's first vet covers all of it: a person approves it as the baseline.
@@ -84,7 +99,7 @@ vet)
       echo
       echo "$n scanner findings hold the build, $s supply-chain findings, advisories: $(case "$code" in 0) echo passed;; 10) echo "need approval";; 20) echo "**malicious package**";; esac)."
       echo
-      sed -E 's/^(##+) /\1## /' "$o/destinations.md" "$o/supply-overview.md" "$o/supply.md" "$o/deps.md" "$o/report.md"
+      sed -E 's/^(##+) /\1## /' "$o/destinations.md" "$o/supply-overview.md" "$o/supply.md" "$o/deps.md" "$o/lock-updates.md" "$o/report.md"
     } >> "$out/extra.md"
     rm -rf "$src"
   done < <(jq -c '.[]' "$extras")
@@ -132,6 +147,31 @@ fetch)
   done < <(jq -c '.[]' "$extras")
   ;;
 
+build)
+  up="$(cd "${2:?upstream dir}" && pwd)" locks="${3:-}"
+  for d in "$up"/plugins/extra/*/; do
+    [ -d "$d" ] || continue
+    d="${d%/}" name="$(basename "$d")"
+    plugin="$("$0" dir "$d")" p="${locks:+$locks/$name.patch}" fixed=""
+    if [ -n "$p" ] && [ -s "$p" ]; then
+      if patch -s -f -p1 -d "$d" --dry-run < "$p" > /dev/null && patch -s -f -p1 -d "$d" < "$p"; then
+        fixed=1
+        echo "$name: building with the dependency fixes ($(grep -c '^+++ ' "$p") lockfiles)"
+      else
+        echo "::warning::$name: the dependency fixes don't apply; building with its own lockfiles"
+      fi
+    fi
+    "$up/plugins/build.sh" "$plugin" && continue
+    if [ -n "$fixed" ]; then
+      echo "::warning::$name failed to build with the dependency fixes; building again with its own lockfiles"
+      patch -s -f -R -p1 -d "$d" < "$p"
+      "$up/plugins/build.sh" "$plugin" && continue
+    fi
+    echo "::warning::$name doesn't build against this upstream SDK; it is left out of this release"
+    rm -rf "$d"
+  done
+  ;;
+
 dir)
   d="${2:?plugins/extra/<dir>}"; d="${d%/}"
   sub="$(cat "$d/.plugin-dir" 2>/dev/null || true)"
@@ -146,5 +186,5 @@ publishers)
     entries | while read -r _ _ publisher name; do printf -- '--publisher\n%s=%s\n' "$publisher" "$name"; done
   fi
   ;;
-*) echo "usage: $0 resolve|vet|fetch|dir|publishers" >&2; exit 1 ;;
+*) echo "usage: $0 resolve|vet|fetch|build|dir|publishers" >&2; exit 1 ;;
 esac

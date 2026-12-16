@@ -4,7 +4,7 @@
 # left at upstream's version and the rest are checked again; what passes is kept.
 #
 #   vet-fixes.sh <upstream-checkout at $SHA> <osv-scanner> <vet-dir>
-#   (env SHA; writes <vet-dir>/lock-updates.patch and lock-updates.md, <vet-dir>/fixes/)
+#   (env SHA; ALL_LOCKFILES=1 checks every lockfile, as for plugins; writes <vet-dir>/lock-updates.patch and lock-updates.md, <vet-dir>/fixes/)
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -20,7 +20,7 @@ for attempt in 1 2 3; do
   git -C "$up" -c user.name=vet -c user.email=vet@localhost -c commit.gpgsign=false commit -qam "dependency fixes"
   rm -rf "$vet/fixes"
   python3 -I "$here/vet_supply.py" --repo "$up" --base "$SHA" --head "$(git -C "$up" rev-parse HEAD)" \
-    --config "$here/vet" --out "$vet/fixes" > /dev/null
+    --config "$here/vet" --out "$vet/fixes" ${ALL_LOCKFILES:+--all-lockfiles} > /dev/null
   code=0
   "$here/vet-deps.sh" "$osv" "$up" "$vet/fixes" > /dev/null || code=$?
   # Packages to leave out: those a supply-chain finding names, and any with a held advisory.

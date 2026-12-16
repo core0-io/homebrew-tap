@@ -85,7 +85,10 @@ For every plugin:
   and the supply-chain check. Its first vet covers the whole repository and always needs approval;
   plugins sharing a repository and commit are vetted once;
 - it's built against the SDK of the vetted upstream commit, from its own lockfile (one without a
-  `Cargo.lock`, or whose web page has no `pnpm-lock.yaml`, is left out);
+  `Cargo.lock`, or whose web page has no `pnpm-lock.yaml`, is left out), with the same dependency
+  fixes as upstream: dependencies with a fixed advisory move to their newest compatible version in
+  its lockfiles only, checked like any upgrade, and if it doesn't build with them it's built again
+  from its own lockfiles;
 - it's signed with our key under its own publisher id (the prefix of its plugin id), in the
   same isolated signing job.
 
