@@ -457,8 +457,26 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { repository: "${{ env.UPSTREAM }}", ref: "${{ env.SHA }}", path: upstream, persist-credentials: false }
       - run: '[ "$(git -C upstream rev-parse HEAD)" = "$SHA" ]'
+      # The Lombok agent builds on the JDK upstream's README names (module-info.class records it).
+      - name: Lombok's JDK
+        id: lombok
+        run: |
+          set -euo pipefail
+          jdk="$(sed -nE 's/^- Build environment:.*(Temurin|OpenJDK|JDK) ([0-9]+).*/\2/p' upstream/java/lombok/README.md | head -1)"
+          echo "jdk=${jdk:-25}" >> "$GITHUB_OUTPUT"
+          echo "Lombok agent: JDK ${jdk:-25 (the README names none)}"
+      # 25 for the helper jars (the default, listed last); the Lombok agent's JDK too.
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with: { distribution: temurin, java-version: "25" }
+        with:
+          distribution: temurin
+          java-version: |
+            ${{ steps.lombok.outputs.jdk }}
+            25
+      - env:
+          JDK: ${{ steps.lombok.outputs.jdk }}
+        run: |
+          var="JAVA_HOME_${JDK}_X64"
+          echo "LOMBOK_JAVA_HOME=${!var}" >> "$GITHUB_ENV"
       - run: sudo apt-get update && sudo apt-get install -y ant
       - name: Reuse unchanged jars
         run: |

@@ -32,7 +32,7 @@ helpers() {
   for n in java-build java-usages jdbc-bridge junit-runner jvm-inspect kotlin-bridge; do
     echo "$n build-java-helpers.sh openidea-$n.jar"
   done
-  echo "lombok build-lombok.sh $(sed -n 's/^JAR=//p' "$here/build-lombok.sh")"
+  echo "lombok build-lombok.sh $("$here/build-lombok.sh" --jar "$src")"
 }
 
 key() {
@@ -40,7 +40,11 @@ key() {
   {
     echo "tree $(git -C "$src" rev-parse "HEAD:java/$name")"
     echo "recipe $(shasum -a 256 "$here/$recipe" | cut -d' ' -f1)"
-    echo "java $(java -version 2>&1 | head -2 | tr '\n' ' ')"
+    # Lombok builds on its own JDK (build-lombok.sh); the others on the default one.
+    local jdk="java"
+    [ "$name" != lombok ] || jdk="${LOMBOK_JAVA_HOME:-${JAVA_HOME:-}}/bin/java"
+    [ -x "$jdk" ] || jdk=java
+    echo "java $("$jdk" -version 2>&1 | head -2 | tr '\n' ' ')"
     [ "$name" != lombok ] || echo "ant $(ant -version 2>&1 | head -1)"
   } | shasum -a 256 | cut -d' ' -f1
 }
