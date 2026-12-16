@@ -93,8 +93,17 @@ For every plugin:
   same isolated signing job.
 
 A plugin that can't be resolved or doesn't build against a new upstream SDK is left out of that
-release with a warning, so the IDE update still ships; the release notes list what's in. A new
-plugin version ships with the next upstream release, or straight away with a `force` rebuild.
+release with a warning, so the IDE update still ships; the release notes list what's in.
+
+A new plugin version doesn't wait for the next upstream release. When the daily check finds the
+newest upstream release already built but a plugin at a commit we haven't released (or one added
+to or taken off the lists), it starts a **plugins-only run**: the plugins are vetted (upstream's
+side of the vet is empty), built, signed, and replace the plugins in that release:
+`plugins-index.json`, the packages, `SHA256SUMS` and the notes' plugin table, with new
+provenance. The app reads its plugin index from the release of its own version, so the update
+shows up in the IDE without an app build, a cask change or `brew upgrade`. The app and the rest
+of the release are never replaced this way. `versions.json` → `.openidea.extra_plugins[<key>]`
+records `released` (the commit last put in a release, built or not) besides `vetted`.
 
 ## Vetting the source
 

@@ -7,6 +7,10 @@ name: OpenIDEA
 #   - openidea-server for remote development, built from source and signed with our key
 # All of it gets GitHub build provenance. Then Casks/openidea.rb is updated.
 #
+# When the newest upstream release is already built but a plugin we follow has a new version, a
+# plugins-only run vets, builds and signs just the plugins and replaces them in that release (the
+# app reads its plugin index from the release of its own version): no app build, no cask change.
+#
 # We can't receive upstream's webhooks, so a daily schedule polls for new releases.
 #
 # Nothing is built until the source is vetted (the vet job): what changed since the last upstream
@@ -56,6 +60,7 @@ jobs:
       actions: write # cancel superseded runs
     outputs:
       build: ${{ steps.check.outputs.build }}
+      plugins_only: ${{ steps.check.outputs.plugins_only }}
       vet: ${{ steps.check.outputs.vet }}
       base: ${{ steps.check.outputs.base }}
       tag: ${{ steps.check.outputs.tag }}
@@ -116,19 +121,37 @@ jobs:
           fi
           vet=$build
           if [ "$VET_ONLY" = true ]; then vet=true; build=false; fi
+          # Extra plugins (extra-plugins.txt, marketplace-plugins.txt), each resolved to the commit
+          # vetted and built.
+          extras="$(scripts/openidea/extra-plugins.sh resolve)"
+          base="$(jq -r '.openidea.vetted // ""' "$VERSIONS")"
+          # Nothing new upstream: a plugin at a commit we haven't released (or one added to or taken
+          # off the lists) makes this a plugins-only run for the release of this tag.
+          plugins_only=false
+          if [ "$build" = false ] && [ "$VET_ONLY" != true ] && gh release view "openidea-v${tag#v}" > /dev/null 2>&1; then
+            changed="$(jq -r --argjson e "$extras" '(.openidea.extra_plugins // {}) as $p
+              | ([$e[] | (.key // .repo) as $k | select(($p[$k] | (.released // .vetted // "")) != .commit) | $k]
+                 + ([$p | keys[]] - [$e[] | .key // .repo]))
+              | unique | join(" ")' "$VERSIONS")"
+            if [ -n "$changed" ]; then
+              echo "::notice::plugins changed since the release of $tag: $changed"
+              plugins_only=true vet=true base="$sha"
+            fi
+          fi
           {
             echo "build=$build"
+            echo "plugins_only=$plugins_only"
             echo "vet=$vet"
-            # The last upstream commit a person approved; empty until the first vet_only run.
-            echo "base=$(jq -r '.openidea.vetted // ""' "$VERSIONS")"
+            # The last upstream commit a person approved (empty until the first vet_only run); for a
+            # plugins-only run, the release's own commit (upstream's side of the vet is empty).
+            echo "base=$base"
             # The release we last published (java-helpers reuses its unchanged jars).
             echo "previous=$(jq -r '.openidea.version // ""' "$VERSIONS")"
             echo "tag=$tag"
             echo "version=${tag#v}"
             echo "sha=$sha"
             echo "servers=$([ "$BUILD_SERVERS" = true ] && echo true || echo false)"
-            # Extra plugins (extra-plugins.txt), each resolved to the commit vetted and built.
-            echo "extras=$(scripts/openidea/extra-plugins.sh resolve)"
+            echo "extras=$extras"
           } >> "$GITHUB_OUTPUT"
       # Older runs still waiting for review are moot once a newer run vets: nobody approved them,
       # and this run covers the latest release. Approved runs (building) are left to finish.
@@ -227,8 +250,12 @@ jobs:
           DEPS: ${{ steps.deps.outputs.code }}
           EXTRA: ${{ steps.extras.outputs.holding }}
           EXTRA_DEPS: ${{ steps.extras.outputs.code }}
+          PLUGINS_ONLY: ${{ needs.check.outputs.plugins_only }}
         run: |
           set -euo pipefail
+          # A plugins-only run: upstream's code is the release's, approved then; only the plugins'
+          # advisories count.
+          [ "$PLUGINS_ONLY" != true ] || DEPS=0
           [ "$EXTRA_DEPS" -le "$DEPS" ] || DEPS="$EXTRA_DEPS"
           mode="$(jq -r .mode vet/findings.json)"
           n="$(jq '.holding' vet/findings.json)"
@@ -307,7 +334,7 @@ jobs:
     name: Plugins
     needs: [check, vet, approve]
     if: >-
-      !cancelled() && needs.check.outputs.build == 'true' && needs.vet.result == 'success' &&
+      !cancelled() && (needs.check.outputs.build == 'true' || needs.check.outputs.plugins_only == 'true') && needs.vet.result == 'success' &&
       (needs.approve.result == 'success' || needs.approve.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -940,16 +967,8 @@ jobs:
             esac
             echo "- plugins: upstream ships no official plugins since 0.1.60; these are built from their authors' source at the commit vetted, against this release's SDK, and signed with our key:"
             echo
-            echo "  | Plugin | Source | In this release |"
-            echo "  |---|---|---|"
-            jq -r '.[] | [(if .id != "" then .id else .repo end), .repo, .commit, (.ref // ""), .publisher, .id] | @tsv' <<< "$EXTRAS" |
-              while IFS=$'\t' read -r label repo commit ref publisher id; do
-                pattern="dist/$publisher.*.oiplugin"
-                [ -z "$id" ] || pattern="dist/$id-*.oiplugin"
-                state="yes"
-                compgen -G "$pattern" >/dev/null || state="**no** (didn't build; see the build run)"
-                echo "  | \`$label\` | [\`$repo\`](https://github.com/$repo/tree/$commit) ${ref:+$ref }\`${commit:0:12}\` | $state |"
-              done
+            printf '%s' "$EXTRAS" > "$RUNNER_TEMP/extras.json"
+            scripts/openidea/plugin-table.sh "$RUNNER_TEMP/extras.json" dist
             echo
             echo "- the helper jars upstream commits pre-built (embedded in the app and server), rebuilt from source:"
             echo
@@ -992,7 +1011,8 @@ jobs:
             jq --arg v "$VERSION" --arg t "$TAG" --arg s "$SHA" \
               --argjson e "$EXTRAS" \
               '.openidea.version = $v | .openidea.commits[$t] = $s | .openidea.vetted = $s
-               | reduce $e[] as $x (.; .openidea.extra_plugins[$x.key // $x.repo].vetted = $x.commit)' versions.json > v.tmp && mv v.tmp versions.json
+               | .openidea.extra_plugins = ((.openidea.extra_plugins // {}) | with_entries(select(.key as $k | [$e[] | .key // .repo] | index($k))))
+               | reduce $e[] as $x (.; .openidea.extra_plugins[$x.key // $x.repo] += {vetted: $x.commit, released: $x.commit})' versions.json > v.tmp && mv v.tmp versions.json
             git add Casks/openidea.rb versions.json
             git commit -m "chore(openidea): release $VERSION from upstream ${SHA:0:12} [skip actions]"
           fi
@@ -1003,4 +1023,97 @@ jobs:
           set -euo pipefail
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
             --jq '.artifacts[] | select(.name != "vet-report" and .name != "egress" and .name != "binary-hosts") | .id' |
+            while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"; done
+
+  # A plugins-only run: the plugins in the release of this tag are replaced with the ones just built
+  # and signed (the app reads plugins-index.json from the release of its own version). The app and
+  # everything else in the release stay as they are.
+  publish-plugins:
+    name: Update plugins in the release
+    needs: [check, vet, sign-plugins]
+    if: "!cancelled() && needs.check.outputs.plugins_only == 'true' && needs.sign-plugins.result == 'success'"
+    runs-on: ubuntu-latest
+    concurrency:
+      group: openidea-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.check.outputs.tag }}
+      VERSION: ${{ needs.check.outputs.version }}
+      EXTRAS: ${{ needs.check.outputs.extras }}
+      VET: ${{ needs.vet.outputs.summary }}
+      APPROVAL: ${{ needs.vet.outputs.needs_approval }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: plugins, path: dist }
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          ours="openidea-v$VERSION"
+          (cd dist && shasum -a 256 ./*.oiplugin plugins-index.json | sed 's| \./| |' > ../plugins.sha256)
+          # The release's SHA256SUMS with its plugin lines replaced.
+          gh release download "$ours" -p SHA256SUMS -O old.sha256
+          { grep -vE ' (.*\.oiplugin|plugins-index\.json)$' old.sha256 || true; cat plugins.sha256; } > dist/SHA256SUMS
+          cat dist/SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: plugins.sha256
+      - name: Replace the plugins
+        run: |
+          set -euo pipefail
+          ours="openidea-v$VERSION"
+          gh release upload "$ours" dist/*.oiplugin dist/plugins-index.json dist/SHA256SUMS --clobber
+          # Packages the new index no longer lists (older versions, plugins taken off the lists).
+          gh release view "$ours" --json assets -q '.assets[].name' | grep '\.oiplugin$' | while read -r a; do
+            [ -f "dist/$a" ] || { echo "removing $a"; gh release delete-asset "$ours" "$a" --yes; }
+          done
+          # The notes' plugin table, updated.
+          printf '%s' "$EXTRAS" > "$RUNNER_TEMP/extras.json"
+          scripts/openidea/plugin-table.sh "$RUNNER_TEMP/extras.json" dist > table.md
+          {
+            echo
+            echo "  Plugins updated $(date -u +%Y-%m-%d) by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "  (vetted: $VET$([ "$APPROVAL" = true ] && echo "; approved by a person" || echo "; nothing flagged"))."
+          } >> table.md
+          gh release view "$ours" --json body -q .body > old-notes.md
+          python3 -I - old-notes.md table.md > notes.md <<'EOF'
+          import sys
+          old = open(sys.argv[1]).read().splitlines()
+          table = open(sys.argv[2]).read().splitlines()
+          start = next(i for i, l in enumerate(old) if l.startswith("  | Plugin | Source |"))
+          end = start
+          while end < len(old) and old[end].startswith("  |"):
+              end += 1
+          # A previous update's note under the table.
+          if old[end:end + 2] and old[end] == "" and old[end + 1:end + 2] and old[end + 1].startswith("  Plugins updated"):
+              end += 2
+              while end < len(old) and old[end].startswith("  ("):
+                  end += 1
+          print("\n".join(old[:start] + table + old[end:]))
+          EOF
+          gh release edit "$ours" --notes-file notes.md
+      - name: Record the plugins
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase origin main
+          jq --argjson e "$EXTRAS" \
+            '.openidea.extra_plugins = ((.openidea.extra_plugins // {}) | with_entries(select(.key as $k | [$e[] | .key // .repo] | index($k))))
+             | reduce $e[] as $x (.; .openidea.extra_plugins[$x.key // $x.repo] += {vetted: $x.commit, released: $x.commit})' \
+            versions.json > v.tmp && mv v.tmp versions.json
+          git add versions.json
+          git commit -m "chore(openidea): update plugins in release $VERSION [skip actions]"
+          git push origin HEAD:main
+      - name: Delete build artifacts
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.name != "vet-report") | .id' |
             while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"; done
