@@ -358,7 +358,7 @@ jobs:
           # One that doesn't build against this SDK is left out of the release, not fatal.
           for dir in upstream/plugins/extra/*/; do
             [ -d "$dir" ] || continue
-            if ! upstream/plugins/build.sh "$dir"; then
+            if ! upstream/plugins/build.sh "$(tap/scripts/openidea/extra-plugins.sh dir "$dir")"; then
               echo "::warning::$(basename "$dir") doesn't build against this upstream SDK; it is left out of this release"
               rm -rf "$dir"
             fi
@@ -377,6 +377,7 @@ jobs:
           # One folder per publisher (the id's prefix): the tool indexes one publisher at a time.
           by="$RUNNER_TEMP/by-publisher"
           for dir in upstream/plugins/official/*/ upstream/plugins/extra/*/; do
+            [ ! -f "$dir/.plugin-dir" ] || dir="$(tap/scripts/openidea/extra-plugins.sh dir "$dir")"
             [ -f "$dir/plugin.toml" ] || continue
             id="$(sed -n 's/^id *= *"\(.*\)".*/\1/p' "$dir/plugin.toml" | head -1)"
             version="$(sed -n 's/^version *= *"\(.*\)".*/\1/p' "$dir/plugin.toml" | head -1)"

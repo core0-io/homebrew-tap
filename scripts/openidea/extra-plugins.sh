@@ -16,7 +16,9 @@
 #   extra-plugins.sh vet <extras-json> <osv-scanner> <out>
 #       writes <out>/extra/<dir>/… and <out>/extra.md; prints "<holding> <deps-code>"
 #   extra-plugins.sh fetch <extras-json> <upstream-dir>
-#       puts each at plugins/extra/<dir>, building against the upstream checkout's SDK
+#       puts each repository at plugins/extra/<dir> (the plugin's folder in it: .plugin-dir),
+#       building against the upstream checkout's SDK
+#   extra-plugins.sh dir <plugins/extra/<dir>>  prints the plugin's folder
 #   extra-plugins.sh publishers [<extras-json>] --publisher arguments for sign_plugins.py
 set -euo pipefail
 
@@ -24,7 +26,6 @@ here="$(cd "$(dirname "$0")" && pwd)"
 list="$here/extra-plugins.txt"
 versions="${VERSIONS:-$here/../../versions.json}"
 UPSTREAM_GIT="https://github.com/${UPSTREAM:-l0ng-ai/openidea}"
-SDK_DEP='openidea-plugin = { path = "../../../sdk/rust/openidea-plugin" }'
 
 entries() { grep -v '^\s*#' "$list" | awk 'NF >= 4'; }
 # An empty repository for <commit>'s object format (SHA-1, or SHA-256 for 64-digit ids).
@@ -91,35 +92,50 @@ vet)
   ;;
 
 fetch)
+  # The whole repository goes to plugins/extra/<dir> (a plugin can use crates elsewhere in it by
+  # path), and plugins/extra/<dir>/.plugin-dir names the plugin's folder within it.
   extras="${2:?extras json}" up="$(cd "${3:?upstream dir}" && pwd)"
   while read -r e; do
     repo="$(jq -r .repo <<< "$e")" commit="$(jq -r .commit <<< "$e")" dir="$(jq -r .dir <<< "$e")" sub="$(jq -r .subdir <<< "$e")"
-    dest="$up/plugins/extra/$dir" src="$(mktemp -d)"
-    leave_out() { echo "::warning::$dir ($repo @ ${commit:0:12}): $1; it is left out of this release"; rm -rf "$dest" "$src"; }
-    init_for "$src" "$commit"
-    git -C "$src" fetch -q --depth 1 "https://github.com/$repo.git" "$commit"
-    git -C "$src" -c advice.detachedHead=false checkout -q "$commit"
-    [ "$(git -C "$src" rev-parse HEAD)" = "$commit" ]
-    rm -rf "$dest" && mkdir -p "$(dirname "$dest")"
-    if [ ! -f "$src/${sub:+$sub/}plugin.toml" ]; then leave_out "no plugin.toml in ${sub:-the repository root}"; continue; fi
-    cp -R "$src/${sub:+$sub/}." "$dest"
-    rm -rf "$src" "$dest/.git" "$dest/dist" "$dest/target" "$dest/node_modules"
+    dest="$up/plugins/extra/$dir"
+    plugin="$dest${sub:+/$sub}"
+    leave_out() { echo "::warning::$dir ($repo @ ${commit:0:12}): $1; it is left out of this release"; rm -rf "$dest"; }
+    rm -rf "$dest" && mkdir -p "$dest"
+    init_for "$dest" "$commit"
+    git -C "$dest" fetch -q --depth 1 "https://github.com/$repo.git" "$commit"
+    git -C "$dest" -c advice.detachedHead=false checkout -q "$commit"
+    [ "$(git -C "$dest" rev-parse HEAD)" = "$commit" ]
+    rm -rf "$dest/.git"
+    printf '%s\n' "$sub" > "$dest/.plugin-dir"
+    if [ ! -f "$plugin/plugin.toml" ]; then leave_out "no plugin.toml in ${sub:-the repository root}"; continue; fi
+    rm -rf "$plugin/dist" "$plugin/target" "$plugin/node_modules"
     # A web page built from web-src/ is rebuilt here; a committed web/ without one is the source
     # itself (vetted like the rest of the repository) and stays.
-    [ ! -f "$dest/web-src/package.json" ] || rm -rf "$dest/web"
-    if [ -f "$dest/Cargo.toml" ]; then
+    [ ! -f "$plugin/web-src/package.json" ] || rm -rf "$plugin/web"
+    if [ -f "$plugin/Cargo.toml" ]; then
       # Only the dependency versions the vet saw: a component needs its own lockfile.
-      [ -f "$dest/Cargo.lock" ] || { leave_out "no Cargo.lock next to its Cargo.toml (a workspace member?)"; continue; }
-      # Build against the SDK of the vetted upstream commit, whatever the plugin pins.
-      sed -E -i.bak "s|^openidea-plugin[[:space:]]*=[[:space:]]*\\{[^}]*\\}|$SDK_DEP|" "$dest/Cargo.toml"
-      rm -f "$dest/Cargo.toml.bak"
-      grep -qxF "$SDK_DEP" "$dest/Cargo.toml" || { leave_out "no openidea-plugin dependency line to point at the vetted SDK"; continue; }
+      [ -f "$plugin/Cargo.lock" ] || { leave_out "no Cargo.lock next to its Cargo.toml (a workspace member?)"; continue; }
+      # Build against the SDK of the vetted upstream commit, whatever the plugin (or a crate of
+      # the repository it uses) pins.
+      while read -r toml; do
+        rel="$(python3 -I -c 'import os,sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "$up/sdk/rust/openidea-plugin" "$(dirname "$toml")")"
+        sed -E -i.bak "s|^openidea-plugin[[:space:]]*=[[:space:]]*\\{[^}]*\\}|openidea-plugin = { path = \"$rel\" }|" "$toml"
+        rm -f "$toml.bak"
+      done < <(grep -rlE --include=Cargo.toml '^openidea-plugin[[:space:]]*=' "$dest" || true)
+      grep -qE '^openidea-plugin = \{ path = "[^"]*sdk/rust/openidea-plugin" \}$' "$plugin/Cargo.toml" ||
+        { leave_out "no openidea-plugin dependency line to point at the vetted SDK"; continue; }
     fi
-    if [ -f "$dest/web-src/package.json" ] && [ ! -f "$dest/web-src/pnpm-lock.yaml" ]; then
+    if [ -f "$plugin/web-src/package.json" ] && [ ! -f "$plugin/web-src/pnpm-lock.yaml" ]; then
       leave_out "its web page has no pnpm-lock.yaml"; continue
     fi
     echo "$repo @ ${commit:0:12}${sub:+ ($sub)} -> plugins/extra/$dir"
   done < <(jq -c '.[]' "$extras")
+  ;;
+
+dir)
+  d="${2:?plugins/extra/<dir>}"; d="${d%/}"
+  sub="$(cat "$d/.plugin-dir" 2>/dev/null || true)"
+  echo "$d${sub:+/$sub}"
   ;;
 
 publishers)
@@ -130,5 +146,5 @@ publishers)
     entries | while read -r _ _ publisher name; do printf -- '--publisher\n%s=%s\n' "$publisher" "$name"; done
   fi
   ;;
-*) echo "usage: $0 resolve|vet|fetch|publishers" >&2; exit 1 ;;
+*) echo "usage: $0 resolve|vet|fetch|dir|publishers" >&2; exit 1 ;;
 esac
