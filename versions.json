@@ -1,15 +1,197 @@
 {
   "openidea": {
-    "version": "0.1.58",
+    "version": "0.1.60",
     "commits": {
-      "v0.1.58": "df1af844087375e459b6cfb366c10e3e76ee990c"
+      "v0.1.58": "df1af844087375e459b6cfb366c10e3e76ee990c",
+      "v0.1.60": "f18c9e997d31e658cfba4287756e738eab88f0a6"
     },
     "plugin_key": "8FnCFOrkTIt2zhum56GQ5mZ8lXM5lDWUDIHRMyYaOd8=",
     "server_pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduMiBwdWJsaWMga2V5IENCNENCM0RCNEU0RDgwRjQKVTB6MGdFMU8yN05NeXd5VWIvbXl2YXY5RnkzUVUrUjV0czkzbkNEY3EzczFScXJIQWNjNTRmVWoK",
-    "vetted": "df1af844087375e459b6cfb366c10e3e76ee990c",
+    "vetted": "f18c9e997d31e658cfba4287756e738eab88f0a6",
     "extra_plugins": {
       "dekelpilli/open-elliptic": {
-        "vetted": "c318d7610ead867525cfeca05011074d802bc6f9e54e17603016106b9bbfe9a9"
+        "vetted": "63add491b4be31f098fa550ed62da849e30734976c3a29c7cfdd7db3ecae526a",
+        "released": "63add491b4be31f098fa550ed62da849e30734976c3a29c7cfdd7db3ecae526a"
+      },
+      "boenkkk.monokai-flat-fancy": {
+        "vetted": "2726b262b6b4303fad5219b34945e19c41ac28ac",
+        "released": "2726b262b6b4303fad5219b34945e19c41ac28ac"
+      },
+      "d2a8k3u.carrot": {
+        "vetted": "e9d35e732234b123bc09a79a847463c4a5ef0f2d",
+        "released": "e9d35e732234b123bc09a79a847463c4a5ef0f2d"
+      },
+      "deussixik.material-theme": {
+        "vetted": "6a2900889d52b7b61af717680ed400e01c03d48d",
+        "released": "6a2900889d52b7b61af717680ed400e01c03d48d"
+      },
+      "ffgenius.one-dark-pro-theme": {
+        "vetted": "175f1a7f57e686c011dae0f740b6e678e8badd7c",
+        "released": "175f1a7f57e686c011dae0f740b6e678e8badd7c"
+      },
+      "fforfachriza.github-theme": {
+        "vetted": "8067778453fe7a593fe9abe5adeb95c88d4599ab",
+        "released": "8067778453fe7a593fe9abe5adeb95c88d4599ab"
+      },
+      "fgbg.mori": {
+        "vetted": "12dcac0e2f3a31ac5f693c13410c024401fac5cc",
+        "released": "12dcac0e2f3a31ac5f693c13410c024401fac5cc"
+      },
+      "haohaaaa.bluloco-light": {
+        "vetted": "24e31ab5333a2f465bb78e3f70387516710ae976",
+        "released": "24e31ab5333a2f465bb78e3f70387516710ae976"
+      },
+      "huanglininn.nebula-aura": {
+        "vetted": "6acb282a2b815fe1932349eb59c98b60c01098d8",
+        "released": "6acb282a2b815fe1932349eb59c98b60c01098d8"
+      },
+      "i-zhirov.gruvbox-theme": {
+        "vetted": "48e3efb745d92d1ab56922ec607c34a190a459d7",
+        "released": "48e3efb745d92d1ab56922ec607c34a190a459d7"
+      },
+      "jaw52.catppuccin-theme": {
+        "vetted": "b55fba4869751074518984c2e809154b89576890",
+        "released": "b55fba4869751074518984c2e809154b89576890"
+      },
+      "journeybyte.dracula-theme": {
+        "vetted": "a15434297b3f94ecf7fbb2d178ca053723574dad",
+        "released": "a15434297b3f94ecf7fbb2d178ca053723574dad"
+      },
+      "kohath.kiln-theme": {
+        "vetted": "0f5d8c38a1de4ba1407c79f74de49abf2cf03035",
+        "released": "0f5d8c38a1de4ba1407c79f74de49abf2cf03035"
+      },
+      "lanfunoe.dark-plus": {
+        "vetted": "ce2ca514d6c3db39acc0db9cb1f7d35227f0b19c",
+        "released": "ce2ca514d6c3db39acc0db9cb1f7d35227f0b19c"
+      },
+      "longafter.islands-darcula": {
+        "vetted": "d78dc3c9ad8fcb5b4167e3b1c3e92cedd8699beb",
+        "released": "d78dc3c9ad8fcb5b4167e3b1c3e92cedd8699beb"
+      },
+      "mi.ayu": {
+        "vetted": "911917f45e4475bc9e4ca40590df34319fb4bd43",
+        "released": "911917f45e4475bc9e4ca40590df34319fb4bd43"
+      },
+      "mrboombastic.night-owl": {
+        "vetted": "848673d0feb50df433386567ee3eff213e0543df",
+        "released": "848673d0feb50df433386567ee3eff213e0543df"
+      },
+      "myrqv0x.blackwire": {
+        "vetted": "d8f419accdc1e3cdad01aa134f3b97994a134843",
+        "released": "d8f419accdc1e3cdad01aa134f3b97994a134843"
+      },
+      "myrqv0x.tokyo-night": {
+        "vetted": "7fc2e6461884e4e5ce998e080ee669fc402ada65",
+        "released": "7fc2e6461884e4e5ce998e080ee669fc402ada65"
+      },
+      "myrrr.atom-one-themes": {
+        "vetted": "d89a736d1e60cb931f2e9af276338e0cd010e5b7",
+        "released": "d89a736d1e60cb931f2e9af276338e0cd010e5b7"
+      },
+      "quenzvezda.eclipse-dark-theme": {
+        "vetted": "955cb78f880ae00f4c098d99ed477a0219e65607",
+        "released": "955cb78f880ae00f4c098d99ed477a0219e65607"
+      },
+      "rhombicdodecahedron.doppler": {
+        "vetted": "4f5274656773e431d3c8cda8da47fa7bb5adfcfa",
+        "released": "4f5274656773e431d3c8cda8da47fa7bb5adfcfa"
+      },
+      "shamork.openidea-vs-theme": {
+        "vetted": "2b0debcb587d0ea0964f34f54e4c92322f8bde8d8278aef610bdeb42828b3a0b",
+        "released": "2b0debcb587d0ea0964f34f54e4c92322f8bde8d8278aef610bdeb42828b3a0b"
+      },
+      "winc.themes": {
+        "vetted": "903f23733aed4ce8aa8226b21c48994ad1476dda",
+        "released": "903f23733aed4ce8aa8226b21c48994ad1476dda"
+      },
+      "xcode-dark.theme": {
+        "vetted": "edb15aebbba0b3492a787ac9854c135c303838ef",
+        "released": "edb15aebbba0b3492a787ac9854c135c303838ef"
+      },
+      "jaw52.catppuccin-icons": {
+        "vetted": "49c5e4ef186113cbacba574e7d204bc94f4b28d2",
+        "released": "49c5e4ef186113cbacba574e7d204bc94f4b28d2"
+      },
+      "journeybyte.material-icon-theme": {
+        "vetted": "bd1c22df02154849c8cde7fa01884a15f9077957",
+        "released": "bd1c22df02154849c8cde7fa01884a15f9077957"
+      },
+      "mrboombastic.atom-material-icons": {
+        "vetted": "a3ea9f0fd4d51f3ad6410464cb8ac9dfe3a0d088",
+        "released": "a3ea9f0fd4d51f3ad6410464cb8ac9dfe3a0d088"
+      },
+      "aritti.dotenv": {
+        "vetted": "02aacdccd4e34284add9bd3f4bd36f74affb0f36",
+        "released": "02aacdccd4e34284add9bd3f4bd36f74affb0f36"
+      },
+      "aritti.ignore": {
+        "vetted": "02aacdccd4e34284add9bd3f4bd36f74affb0f36",
+        "released": "02aacdccd4e34284add9bd3f4bd36f74affb0f36"
+      },
+      "aritti.properties": {
+        "vetted": "7c750069d22ab5b26191756a4a5ba8477c77b9ca",
+        "released": "7c750069d22ab5b26191756a4a5ba8477c77b9ca"
+      },
+      "aritti.ideolog": {
+        "vetted": "02aacdccd4e34284add9bd3f4bd36f74affb0f36",
+        "released": "02aacdccd4e34284add9bd3f4bd36f74affb0f36"
+      },
+      "fsk.rainbow-yaml-keys": {
+        "vetted": "eab01b25da6e23b52d421fe3e65ff4ef611db175",
+        "released": "eab01b25da6e23b52d421fe3e65ff4ef611db175"
+      },
+      "wisonlau.rainbow-csv": {
+        "vetted": "453867a7d053effd69dbde02278cc43ebc85abbb",
+        "released": "453867a7d053effd69dbde02278cc43ebc85abbb"
+      },
+      "igallart.markdown-formatter": {
+        "vetted": "792e4431220711eb273cd232004e42275986d210",
+        "released": "792e4431220711eb273cd232004e42275986d210"
+      },
+      "pihentagy.asciidoc": {
+        "vetted": "2712f5fc25dfbe1089686e7f7d2228c8d60c3000",
+        "released": "2712f5fc25dfbe1089686e7f7d2228c8d60c3000"
+      },
+      "hwajin.rainbow-things": {
+        "vetted": "a65d37cd256837d1914acfdc55827975d569ed48",
+        "released": "a65d37cd256837d1914acfdc55827975d569ed48"
+      },
+      "inf1mum.scope-highlight": {
+        "vetted": "b54fbd5ee5d5f69fadc7e2ed2c672a9b6a3ac082",
+        "released": "b54fbd5ee5d5f69fadc7e2ed2c672a9b6a3ac082"
+      },
+      "bertyhell.string-manipulation": {
+        "vetted": "66f2aab5042826685ed7e14ce90be909945c6816",
+        "released": "66f2aab5042826685ed7e14ce90be909945c6816"
+      },
+      "suncall.oi.camelcase": {
+        "vetted": "b90fb236b19931f976a6bfb1840b188b76539975",
+        "released": "b90fb236b19931f976a6bfb1840b188b76539975"
+      },
+      "zaojiaoci.cargo-guard": {
+        "vetted": "9571b5e6f647c405721053c86aeefd09744129d4",
+        "released": "9571b5e6f647c405721053c86aeefd09744129d4"
+      },
+      "allen.goto-interface": {
+        "vetted": "3b6b1854cc1d831ce0c832707f53ed25ceddfb48",
+        "released": "3b6b1854cc1d831ce0c832707f53ed25ceddfb48"
+      },
+      "xirf.go-memory-visualizer": {
+        "vetted": "82791a5a849422dd2b1de43d103ae8d061752981",
+        "released": "82791a5a849422dd2b1de43d103ae8d061752981"
+      },
+      "fjb-za.npm-versions": {
+        "vetted": "e50605255547a6139910eff927a5f13c757d3812",
+        "released": "e50605255547a6139910eff927a5f13c757d3812"
+      },
+      "fjb-za.prettier": {
+        "vetted": "26cb73242de3972fa6af519a37df039cfca3c9d7",
+        "released": "26cb73242de3972fa6af519a37df039cfca3c9d7"
+      },
+      "aritti.dependency-audit": {
+        "vetted": "7c750069d22ab5b26191756a4a5ba8477c77b9ca",
+        "released": "7c750069d22ab5b26191756a4a5ba8477c77b9ca"
       }
     }
   }
