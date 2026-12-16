@@ -10,6 +10,8 @@
 #   plugin index     -> our release of this version (official plugins we build and sign)
 #   openidea-server  -> our release of this version (servers we build and sign)
 #   java-analyzer    -> removed; Java uses Eclipse JDT LS
+#   phone pairing    -> off (no iroh endpoint, no relays; upstream adds its own relay on Tencent
+#                       Cloud, 122.51.164.233, which is removed too)
 set -euo pipefail
 
 src="${1:?upstream checkout}"
@@ -84,4 +86,30 @@ replace "$java" $'name = "jdtls"\nfallback = true\n' $'name = "jdtls"\n'
 perl -0pi -e 's/\n    ToolSpec \{\n        name: "java-analyzer",.*?\n    \},(?=\n)//s' "$tools"
 ! grep -q 'l0ng-ai/java-analyzer' "$tools" || fail "java-analyzer still in $tools"
 
-echo "patched: updater off; plugins and remote servers from ${releases}/openidea-v${version}; java-analyzer removed (JDT LS)"
+# 5. No phone pairing. A paired phone gets the IDE's projects, terminals and agents over iroh,
+#    through relays: n0's and upstream's own, a bare IP address on Tencent Cloud (Beijing). The
+#    desktop (and openidea-server) never binds the endpoint, so nothing can pair and no relay is
+#    contacted; the relay is taken out of the list as well, in case anything else builds one.
+pair="$src/crates/ide-pair/src/lib.rs"
+replace "$pair" \
+  'pub async fn bind_desktop(key_file: &Path) -> Result<Endpoint, PairError> {' \
+  'pub async fn bind_desktop(key_file: &Path) -> Result<Endpoint, PairError> {
+    if true {
+        return Err(PairError::Connect("phone pairing is turned off in this build".into()));
+    }'
+replace "$pair" \
+  '    let url: RelayUrl = OPENIDEA_RELAY.parse().expect("OpenIDEA relay URL");
+    map.insert(url.clone(), Arc::new(url.into()));
+    RelayMode::Custom(map)' \
+  '    RelayMode::Custom(map)'
+replace "$pair" 'use iroh::{Endpoint, RelayMode, RelayUrl, SecretKey};' 'use iroh::{Endpoint, RelayMode, SecretKey};'
+perl -0pi -e 's/\nconst OPENIDEA_RELAY: &str = "[^"]*";\n/\n/' "$pair"
+! grep -nE '122\.51\.164\.233|OPENIDEA_RELAY' "$pair" || fail "the OpenIDEA relay is still in $pair"
+# The updater's mirror on cnb.cool (unused: the updater is off), so the app doesn't name it at all.
+replace "$src/src-tauri/src/commands/window.rs" \
+  'const CNB_ENDPOINT: &str = "https://cnb.cool/l0ng-ai/openidea/-/releases/latest/download/latest.json";' \
+  'const CNB_ENDPOINT: &str = "";'
+# (The app binary's host scan, binary-hosts, shows anything else that still names it.)
+! grep -nF 'cnb.cool' "$src/src-tauri/src/commands/window.rs" "$server" || fail "cnb.cool still named in the app"
+
+echo "patched: phone pairing off (no relays); updater off; plugins and remote servers from ${releases}/openidea-v${version}; java-analyzer removed (JDT LS)"
