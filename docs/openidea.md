@@ -62,7 +62,11 @@ The fixes get the same checks as any upgrade (publishers, a diff of each package
 package whose fix is flagged stays at upstream's version and the rest are checked again
 ([`vet-fixes.sh`](../scripts/openidea/vet-fixes.sh)); nothing is held for approval. The builds apply them
 ([`lock-fallback.sh`](../scripts/openidea/lock-fallback.sh)); a build that fails with them is
-redone with upstream's lockfiles. The vet summary and the release notes list what moved.
+redone with the Rust fixes only, then the npm fixes only, and last with upstream's lockfiles, so
+one fix that breaks the build (an npm package whose new types upstream's code doesn't type-check
+against, say) costs only the fixes of its own kind. A front-end failure shows up within minutes
+(the front end builds first), so a retry costs little. The vet summary and the release notes
+list what moved and which kind was kept.
 
 ## Plugins
 

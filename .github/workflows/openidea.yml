@@ -963,6 +963,11 @@ jobs:
             case "$APP_LOCKS" in
               updated) echo "- dependency fixes beyond upstream (lockfiles only; plugins: ${PLUGIN_LOCKS:-n/a}):"; echo
                        sed -n '/^| Lockfile/,/^$/p' locks/lock-updates.md; echo ;;
+              rust-only | npm-only)
+                kind="$([ "$APP_LOCKS" = rust-only ] && echo Rust || echo npm)"
+                file="$([ "$APP_LOCKS" = rust-only ] && echo 'Cargo\.lock' || echo 'pnpm-lock\.yaml')"
+                echo "- dependency fixes beyond upstream, the $kind ones only: the app didn't build with all of them (lockfiles only; plugins: ${PLUGIN_LOCKS:-n/a}):"; echo
+                sed -n '/^| Lockfile/,/^$/p' locks/lock-updates.md | grep -E "^\|(---| Lockfile)|^\| \`([^\`]*/)?$file\` " || true; echo ;;
               upstream-fallback) echo "- dependency fixes: the app didn't build with them, so it uses upstream's lockfiles" ;;
             esac
             echo "- plugins: upstream ships no official plugins since 0.1.60; these are built from their authors' source at the commit vetted, against this release's SDK, and signed with our key:"
