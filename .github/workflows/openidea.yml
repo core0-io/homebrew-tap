@@ -177,6 +177,8 @@ jobs:
     outputs:
       needs_approval: ${{ steps.decide.outputs.needs_approval }}
       summary: ${{ steps.decide.outputs.summary }}
+      # true: upstream's advisories pass only with the dependency fixes (see Decide).
+      needs_fixes: ${{ steps.decide.outputs.needs_fixes }}
     env:
       SHA: ${{ needs.check.outputs.sha }}
       BASE: ${{ needs.check.outputs.base }}
@@ -256,6 +258,16 @@ jobs:
           # A plugins-only run: upstream's code is the release's, approved then; only the plugins'
           # advisories count.
           [ "$PLUGINS_ONLY" != true ] || DEPS=0
+          # Advisories the dependency fixes take care of don't hold the vet: what counts is what is
+          # left after them (vet/fixes/deps.json). If the app is then built without the fixes, the
+          # release is held before publishing instead (approve-release).
+          needs_fixes=false
+          if [ "$DEPS" = 10 ] && [ -s vet/lock-updates.patch ] && [ -f vet/fixes/deps.json ] &&
+            [ "$(jq '[.[] | select(.holds)] | length' vet/fixes/deps.json)" = 0 ]; then
+            DEPS=0 needs_fixes=true
+            echo "::notice::the advisories that need approval are fixed by the dependency fixes"
+          fi
+          echo "needs_fixes=$needs_fixes" >> "$GITHUB_OUTPUT"
           [ "$EXTRA_DEPS" -le "$DEPS" ] || DEPS="$EXTRA_DEPS"
           mode="$(jq -r .mode vet/findings.json)"
           n="$(jq '.holding' vet/findings.json)"
@@ -816,14 +828,16 @@ jobs:
 
   # Hosts and IP addresses in the built app's executables, compared with the previous release's
   # (scripts/openidea/binary_hosts.py). Dependencies' destinations are invisible to the source vet;
-  # new ones hold the release for a second look (approve-release). Runs nothing it reads.
+  # new ones hold the release for a second look (approve-release). So does an app built without the
+# dependency fixes when the vet passed upstream's advisories only with them. Runs nothing it reads.
   binary-hosts:
     name: Hosts in the app binary
-    needs: [check, sign-app]
+    needs: [check, vet, app, sign-app]
     if: "!cancelled() && needs.sign-app.result == 'success'"
     runs-on: ubuntu-latest
     outputs:
       new: ${{ steps.compare.outputs.new }}
+      hold: ${{ steps.hold.outputs.hold }}
     env:
       GH_TOKEN: ${{ github.token }}
       PREVIOUS: ${{ needs.check.outputs.previous }}
@@ -853,22 +867,40 @@ jobs:
             --allow scripts/openidea/vet/egress-allowlist.txt --allow scripts/openidea/vet/runtime-egress-allowlist.txt \
             --out binary-hosts | tee -a "$GITHUB_OUTPUT"
           cat binary-hosts/binary-hosts.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Hold
+        id: hold
+        env:
+          NEW: ${{ steps.compare.outputs.new }}
+          NEEDS_FIXES: ${{ needs.vet.outputs.needs_fixes }}
+          APP_LOCKS: ${{ needs.app.outputs.locks }}
+        run: |
+          set -euo pipefail
+          hold=false
+          [ "$NEW" = 0 ] || hold=true
+          if [ "$NEEDS_FIXES" = true ] && [ "$APP_LOCKS" != updated ]; then
+            hold=true
+            msg="the app was built with locks=$APP_LOCKS, not all the dependency fixes: advisories the vet passed only with them may be in this release (see the vet's deps.md and lock-updates.md)"
+            echo "::warning::$msg"
+            printf '\n**Dependency fixes:** %s\n' "$msg" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "hold=$hold" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with: { name: binary-hosts, path: binary-hosts/, retention-days: 30 }
 
-  # New hosts in the binary: a person reads the binary-hosts job summary before anything is released.
+  # New hosts in the binary, or an app built without the dependency fixes it needed: a person reads
+  # the binary-hosts job summary before anything is released.
   approve-release:
     name: Approve new hosts in the binary
     needs: [binary-hosts]
-    if: "!cancelled() && needs.binary-hosts.result == 'success' && needs.binary-hosts.outputs.new != '0'"
+    if: "!cancelled() && needs.binary-hosts.result == 'success' && needs.binary-hosts.outputs.hold == 'true'"
     runs-on: ubuntu-latest
     # An approval gate, not a deployment: no deployment record (required reviewers still apply).
     environment: { name: openidea-vet, deployment: false }
     steps:
       - env:
           NEW: ${{ needs.binary-hosts.outputs.new }}
-        run: echo "Approved - $NEW new hosts or IP addresses in the app binary"
+        run: echo "Approved - $NEW new hosts or IP addresses in the app binary (and any dependency fixes left out)"
 
   publish:
     name: Release and update cask
@@ -878,7 +910,7 @@ jobs:
       always() && needs.check.outputs.build == 'true' &&
       needs.java-helpers.result == 'success' && needs.sign-plugins.result == 'success' && needs.sign-app.result == 'success' && needs.egress.result == 'success' &&
       needs.binary-hosts.result == 'success' &&
-      (needs.approve-release.result == 'success' || (needs.approve-release.result == 'skipped' && needs.binary-hosts.outputs.new == '0')) &&
+      (needs.approve-release.result == 'success' || (needs.approve-release.result == 'skipped' && needs.binary-hosts.outputs.hold == 'false')) &&
       (needs.sign-servers.result == 'success' || (needs.sign-servers.result == 'skipped' && needs.check.outputs.servers != 'true'))
     runs-on: ubuntu-latest
     # One release at a time; a queued one waits rather than being dropped.
