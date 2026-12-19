@@ -2,3 +2,4 @@
 # Lower scores are reported but never hold one; MAL- (known-malicious packages) always blocks.
 # ID   package   why accepted (date)
 GHSA-hrxw-jjj6-2g2j   dompurify 3.4.17   upstream's to fix; sanitizer bypass in the app's own UI, no untrusted HTML by default (baseline v0.1.58, 2026-12-08)
+GHSA-p4f5-76q4-ffq7   vite 8.3.x   dev server only (network-exposed `vite dev`); the release build runs `vite build`, and vite isn't shipped in the app (2026-12-19)
