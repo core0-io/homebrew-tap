@@ -10,7 +10,7 @@
 #   plugin index     -> our release of this version (official plugins we build and sign)
 #   openidea-server  -> our release of this version (servers we build and sign)
 #   java-analyzer    -> removed; Java uses Eclipse JDT LS
-#   phone pairing    -> off (no iroh endpoint, no relays; upstream adds its own relay on Tencent
+#   iroh pairing/P2P -> off (no iroh endpoint, no relays; upstream adds its own relay on Tencent
 #                       Cloud, 122.51.164.233, which is removed too)
 set -euo pipefail
 
@@ -86,25 +86,41 @@ replace "$java" $'name = "jdtls"\nfallback = true\n' $'name = "jdtls"\n'
 perl -0pi -e 's/\n    ToolSpec \{\n        name: "java-analyzer",.*?\n    \},(?=\n)//s' "$tools"
 ! grep -q 'l0ng-ai/java-analyzer' "$tools" || fail "java-analyzer still in $tools"
 
-# 5. No phone pairing. A paired phone gets the IDE's projects, terminals and agents over iroh,
-#    through relays: n0's and upstream's own, a bare IP address on Tencent Cloud (Beijing). The
-#    desktop (and openidea-server) never binds the endpoint, so nothing can pair and no relay is
-#    contacted; the relay is taken out of the list as well, in case anything else builds one.
+# 5. No iroh pairing or P2P connections. A paired phone (or, since 0.1.61, a paired desktop) gets
+#    the IDE's projects, terminals and agents over iroh, and the desktop can dial an iroh:// remote
+#    host; both go through relays: n0's and upstream's own, a bare IP address on Tencent Cloud
+#    (Beijing), which is also the default of the `mobile.relayUrls` setting. Neither the listening
+#    endpoint (desktop, openidea-server) nor the outbound one (P2P remote development) is ever
+#    bound, so nothing pairs or connects and no relay is contacted. The relay is taken out of the
+#    code, the setting's defaults and its hint as well, in case anything else builds an endpoint.
 pair="$src/crates/ide-pair/src/lib.rs"
-replace "$pair" \
-  'pub async fn bind_desktop(key_file: &Path) -> Result<Endpoint, PairError> {' \
-  'pub async fn bind_desktop(key_file: &Path) -> Result<Endpoint, PairError> {
-    if true {
-        return Err(PairError::Connect("phone pairing is turned off in this build".into()));
+off='    if true {
+        return Err(PairError::Connect("iroh pairing and P2P connections are turned off in this build".into()));
     }'
 replace "$pair" \
-  '    let url: RelayUrl = OPENIDEA_RELAY.parse().expect("OpenIDEA relay URL");
-    map.insert(url.clone(), Arc::new(url.into()));
-    RelayMode::Custom(map)' \
-  '    RelayMode::Custom(map)'
-replace "$pair" 'use iroh::{Endpoint, RelayMode, RelayUrl, SecretKey};' 'use iroh::{Endpoint, RelayMode, SecretKey};'
-perl -0pi -e 's/\nconst OPENIDEA_RELAY: &str = "[^"]*";\n/\n/' "$pair"
+  'pub async fn bind_desktop(key_file: &Path, relays: &[RelayUrl]) -> Result<Endpoint, PairError> {' \
+  "pub async fn bind_desktop(key_file: &Path, relays: &[RelayUrl]) -> Result<Endpoint, PairError> {
+$off"
+replace "$pair" \
+  'pub async fn bind_client(key_file: &Path, relays: &[RelayUrl]) -> Result<Endpoint, PairError> {' \
+  "pub async fn bind_client(key_file: &Path, relays: &[RelayUrl]) -> Result<Endpoint, PairError> {
+$off"
+replace "$pair" \
+  '    if relays.is_empty() { vec![OPENIDEA_RELAY.parse().expect("OpenIDEA relay URL")] } else { relays }' \
+  '    relays'
+replace "$pair" '    let relays = parse_relays(value);
+    relays' '    parse_relays(value)'
+perl -0pi -e 's{\n(?:///[^\n]*\n)*pub const OPENIDEA_RELAY: &str = "[^"]*";\n}{\n}' "$pair"
+perl -pi -e 's/\[`OPENIDEA_RELAY`\]/no relay/g' "$pair"
 ! grep -nE '122\.51\.164\.233|OPENIDEA_RELAY' "$pair" || fail "the OpenIDEA relay is still in $pair"
+replace "$src/crates/ide-core/src/settings.rs" \
+  'Self { relay_urls: "https://122.51.164.233".to_string() }' 'Self { relay_urls: String::new() }'
+replace "$src/src/features/settings/model/schema.ts" \
+  'mobile: { relayUrls: "https://122.51.164.233" },' 'mobile: { relayUrls: "" },'
+for f in src/features/settings/pages/tools.tsx src/platform/locales/text/en.json src/platform/locales/text/zh.json; do
+  perl -pi -e 's/Defaults to the built-in relay \(https:\/\/122\.51\.164\.233\)/Pairing is turned off in this build/g; s/默认使用内置中继（https:\/\/122\.51\.164\.233）/此版本已关闭配对/g' "$src/$f"
+done
+! grep -rnF '122.51.164.233' "$src/crates" "$src/src" "$src/src-tauri" || fail "the OpenIDEA relay is still named in the app"
 # The updater's mirror on cnb.cool (unused: the updater is off), so the app doesn't name it at all.
 replace "$src/src-tauri/src/commands/window.rs" \
   'const CNB_ENDPOINT: &str = "https://cnb.cool/l0ng-ai/openidea/-/releases/latest/download/latest.json";' \
@@ -112,4 +128,4 @@ replace "$src/src-tauri/src/commands/window.rs" \
 # (The app binary's host scan, binary-hosts, shows anything else that still names it.)
 ! grep -nF 'cnb.cool' "$src/src-tauri/src/commands/window.rs" "$server" || fail "cnb.cool still named in the app"
 
-echo "patched: phone pairing off (no relays); updater off; plugins and remote servers from ${releases}/openidea-v${version}; java-analyzer removed (JDT LS)"
+echo "patched: iroh pairing and P2P off (no relays); updater off; plugins and remote servers from ${releases}/openidea-v${version}; java-analyzer removed (JDT LS)"
