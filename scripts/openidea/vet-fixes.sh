@@ -27,11 +27,17 @@ for attempt in 1 2 3; do
   flagged="$( {
     jq -r '.findings[] | .detail | split(" ")[0]' "$vet/fixes/supply.json"
     [ "$code" -lt 10 ] || jq -r '.[] | select(.holds) | .package | sub("@[^@]*$"; "")' "$vet/fixes/deps.json"
-  } | sort -u | tr '\n' ' ')"
+  } | sort -u | while read -r p; do
+    # A package already left at upstream's version keeps its advisory there: not a new flag.
+    case " $exclude " in *" $p "*) ;; *) echo "$p" ;; esac
+  done | tr '\n' ' ')"
   [ -n "${flagged// /}" ] || break
   notes+="- left at upstream's version, flagged by the checks: ${flagged% }"$'\n'
   exclude+=" $flagged"
-  [ "$attempt" -lt 3 ] || { : > "$vet/lock-updates.patch"; notes+="- still flagged after three rounds: no fixes applied"$'\n'; }
+  if [ "$attempt" -eq 3 ]; then
+    : > "$vet/lock-updates.patch"
+    printf '## Dependency fixes beyond upstream\n\nNone applied: the fixes were still flagged after three rounds.\n' > "$vet/lock-updates.md"
+  fi
 done
 git -C "$up" -c advice.detachedHead=false checkout -q -f "$SHA"
 
