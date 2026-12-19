@@ -68,6 +68,10 @@ against, say) costs only the fixes of its own kind. A front-end failure shows up
 (the front end builds first), so a retry costs little. The vet summary and the release notes
 list what moved and which kind was kept.
 
+An advisory the fixes take care of doesn't hold the vet: what counts is what is left after them.
+If the app is then built without all of them, the release is held before publishing
+(`approve-release`), since the advisory may be back.
+
 ## Plugins
 
 Upstream removed its official plugins in 0.1.60 (they were examples, not maintained products);
