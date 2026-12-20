@@ -1,13 +1,14 @@
 {
   "openidea": {
-    "version": "0.1.60",
+    "version": "0.1.61",
     "commits": {
       "v0.1.58": "df1af844087375e459b6cfb366c10e3e76ee990c",
-      "v0.1.60": "f18c9e997d31e658cfba4287756e738eab88f0a6"
+      "v0.1.60": "f18c9e997d31e658cfba4287756e738eab88f0a6",
+      "v0.1.61": "2ecabf4af72cdefcf5dbc08b31f436fc262ad26e"
     },
     "plugin_key": "8FnCFOrkTIt2zhum56GQ5mZ8lXM5lDWUDIHRMyYaOd8=",
     "server_pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduMiBwdWJsaWMga2V5IENCNENCM0RCNEU0RDgwRjQKVTB6MGdFMU8yN05NeXd5VWIvbXl2YXY5RnkzUVUrUjV0czkzbkNEY3EzczFScXJIQWNjNTRmVWoK",
-    "vetted": "f18c9e997d31e658cfba4287756e738eab88f0a6",
+    "vetted": "2ecabf4af72cdefcf5dbc08b31f436fc262ad26e",
     "extra_plugins": {
       "dekelpilli/open-elliptic": {
         "vetted": "63add491b4be31f098fa550ed62da849e30734976c3a29c7cfdd7db3ecae526a",
