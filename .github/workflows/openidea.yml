@@ -154,7 +154,8 @@ jobs:
             echo "extras=$extras"
           } >> "$GITHUB_OUTPUT"
       # Older runs still waiting for review are moot once a newer run vets: nobody approved them,
-      # and this run covers the latest release. Approved runs (building) are left to finish.
+      # and this run covers the latest release. Approved runs (building, or waiting at the binary
+      # hosts gate) are left to finish: only a run whose vet approval is pending is cancelled.
       - name: Cancel superseded runs awaiting review
         if: steps.check.outputs.vet == 'true'
         run: |
@@ -162,6 +163,9 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/workflows/openidea.yml/runs?status=waiting&per_page=100" \
             --jq ".workflow_runs[] | select(.id < $GITHUB_RUN_ID) | \"\\(.id) #\\(.run_number)\"" |
             while read -r id number; do
+              pending="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" \
+                --jq '[.jobs[] | select(.name == "Approve vetted source" and .status == "waiting")] | length')"
+              [ "$pending" != 0 ] || { echo "run $number: approved, left to finish"; continue; }
               echo "::notice::cancelling run $number: superseded before it was reviewed"
               gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$id/cancel" >/dev/null
             done
