@@ -9,3 +9,5 @@ cnb.cool
 gh-proxy.com
 # Upstream's iroh relay on Tencent Cloud (pairing and P2P are off)
 122.51.164.233
+# The Go Playground's upload endpoint (sharing code is off)
+play.golang.org

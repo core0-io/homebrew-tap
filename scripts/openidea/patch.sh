@@ -14,6 +14,7 @@
 #                       Cloud, 122.51.164.233, which is removed too)
 #   Android Preview  -> off (no embedded helper jar, no layoutlib download from dl.google.com)
 #   OpenIDEA account -> off (no service URL, whatever OPENIDEA_CLOUD_URL says)
+#   Go Playground    -> off (no code upload to play.golang.org)
 set -euo pipefail
 
 src="${1:?upstream checkout}"
@@ -176,4 +177,24 @@ perl -0pi -e 's/\n#\[cfg\(debug_assertions\)\]\nconst DEVELOPMENT_SERVICE: Optio
 ! grep -nE 'openidea\.sh|OPENIDEA_CLOUD_URL"|DEVELOPMENT_SERVICE' "$src/crates/ide-account/src/lib.rs" || fail "the account service is still configured in ide-account"
 fi
 
-echo "patched: OpenIDEA account off; iroh pairing and P2P off (no relays); updater off; plugins and remote servers from ${releases}/openidea-v${version}; java-analyzer removed (JDT LS); Android Preview off"
+# 8. No Go Playground sharing (0.1.63+). "Open In › Go Playground" uploads the selected code or
+#    the whole file to play.golang.org, readable by anyone with the link: an easy way to publish
+#    company code by mistake. The front end's feature isn't loaded (no action, no menu item) and
+#    the backend command refuses, without the upload URL.
+if [ -f "$src/crates/ide-host/src/ops/go_playground.rs" ]; then
+  goplay="$src/crates/ide-host/src/ops/go_playground.rs"
+  replace "$goplay" 'const SHARE_URL: &str = "https://play.golang.org/share";' 'const SHARE_URL: &str = "";'
+  replace "$goplay" \
+    'pub async fn go_playground_share(text: String) -> IdeResult<String> {' \
+    'pub async fn go_playground_share(text: String) -> IdeResult<String> {
+    if true {
+        return Err(IdeError::unavailable("Go Playground sharing is turned off in this build"));
+    }'
+  # (Its tests, after #[cfg(test)], talk to a local server.)
+  ! sed -n '1,/#\[cfg(test)\]/p' "$goplay" | grep -q 'play\.golang\.org' || fail "the Go Playground URL is still in $goplay"
+  replace "$src/src/features/index.ts" \
+    '  { name: "go-playground", load: () => import("./go-playground") },
+' ''
+fi
+
+echo "patched: Go Playground sharing off; OpenIDEA account off; iroh pairing and P2P off (no relays); updater off; plugins and remote servers from ${releases}/openidea-v${version}; java-analyzer removed (JDT LS); Android Preview off"
