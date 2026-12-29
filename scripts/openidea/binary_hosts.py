@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Hosts and IP addresses the built app names, compared with the previous release's.
 
-  binary_hosts.py --new <app.zip> [--old <app.zip>] --allow <list> [--allow <list>] --out <dir>
+  binary_hosts.py --new <app.zip> [--old <app.zip>] --allow <list> [--allow <list>] [--deny <list>] --out <dir>
 
 Reads every Mach-O file in each zip (read as data, never run or extracted) and collects URL hosts,
 bare domain names and IP addresses written as destinations. Dependencies' hosts are invisible to
@@ -10,7 +10,9 @@ The Rust code is covered; the front end is stored compressed in the binary and i
 and its packages are read by the vet instead).
 
 Writes <out>/binary-hosts.md and binary-hosts.json, and prints `new=<n>`: the hosts and IP
-addresses new since the previous release that no allowlist covers (all of them without --old).
+addresses new since the previous release that no allowlist covers (all of them without --old),
+plus any on a --deny list whether new or not: destinations patch.sh takes out of the app
+(upstream's account service, mirror and relay), so finding one means a patch stopped working.
 """
 
 import argparse
@@ -107,6 +109,7 @@ def main():
     ap.add_argument("--old", type=Path)
     ap.add_argument("--old-label", default="the previous release")
     ap.add_argument("--allow", action="append", default=[], type=Path)
+    ap.add_argument("--deny", action="append", default=[], type=Path)
     ap.add_argument("--out", required=True, type=Path)
     a = ap.parse_args()
     allow = [h for p in a.allow for h in vet.load_list(p)]
@@ -114,6 +117,10 @@ def main():
     old = hosts_in(a.old) if a.old else {}
     added = {h: e for h, e in new.items() if h not in old}
     flagged = {h: e for h, e in added.items() if e["kind"] == "IP" or not vet.host_allowed(h, allow)}
+    deny = [h for p in a.deny for h in vet.load_list(p)]
+    for h, e in new.items():
+        if vet.host_allowed(h, deny):
+            flagged[h] = {**e, "denied": True}
     for ip, e in flagged.items():
         if e["kind"] == "IP":
             e["owner"] = vet.rdap_owner(ip)
@@ -133,10 +140,11 @@ def main():
            "messages, but a relay, telemetry endpoint or hard-coded address would show up here too.", ""]
     if flagged:
         md += ["| | Destination | Where | Context |", "|---|---|---|---|"]
-        for h, e in sorted(flagged.items(), key=lambda x: (x[1]["kind"] != "IP", x[0]))[:300]:
+        for h, e in sorted(flagged.items(), key=lambda x: (not x[1].get("denied"), x[1]["kind"] != "IP", x[0]))[:300]:
             owner = f" ({e['owner']})" if e.get("owner") else ""
             ctx = e["sample"][:140].replace("|", "¦").replace("`", "´")
-            md.append(f"| {'⚠️ IP' if e['kind'] == 'IP' else ''} | `{h}`{owner.replace('|', '¦')} | `{e['files'][0]}` | `{ctx}` |")
+            mark = "⛔ removed by patch.sh" if e.get("denied") else "⚠️ IP" if e["kind"] == "IP" else ""
+            md.append(f"| {mark} | `{h}`{owner.replace('|', '¦')} | `{e['files'][0]}` | `{ctx}` |")
         if len(flagged) > 300:
             md.append(f"| | … {len(flagged) - 300} more in binary-hosts.json | | |")
         md.append("")

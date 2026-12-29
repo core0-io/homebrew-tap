@@ -12,6 +12,8 @@
 #   java-analyzer    -> removed; Java uses Eclipse JDT LS
 #   iroh pairing/P2P -> off (no iroh endpoint, no relays; upstream adds its own relay on Tencent
 #                       Cloud, 122.51.164.233, which is removed too)
+#   Android Preview  -> off (no embedded helper jar, no layoutlib download from dl.google.com)
+#   OpenIDEA account -> off (no service URL, whatever OPENIDEA_CLOUD_URL says)
 set -euo pipefail
 
 src="${1:?upstream checkout}"
@@ -128,4 +130,50 @@ replace "$src/src-tauri/src/commands/window.rs" \
 # (The app binary's host scan, binary-hosts, shows anything else that still names it.)
 ! grep -nF 'cnb.cool' "$src/src-tauri/src/commands/window.rs" "$server" || fail "cnb.cool still named in the app"
 
-echo "patched: iroh pairing and P2P off (no relays); updater off; plugins and remote servers from ${releases}/openidea-v${version}; java-analyzer removed (JDT LS)"
+# 6. No Android Preview (0.1.62+). It embeds a helper jar upstream commits pre-built
+#    (java/android-preview) and, when first used, downloads Google's layoutlib engine from
+#    dl.google.com and runs it in a JVM. We don't use it, so the jar is deleted (nothing embeds
+#    it: use-java-helpers.sh skips it) and the engine is never installed; the UI's preview then
+#    reports that it is turned off.
+# (0.1.61 and older have no Android Preview; plugins-only runs still patch them.)
+if [ -d "$src/crates/ide-android-preview" ]; then
+sdk_java="$src/crates/ide-sdk/src/java.rs"
+replace "$sdk_java" \
+  'pub fn android_preview_jar(data_dir: &Path) -> Option<PathBuf> {
+    install_bundle(
+        data_dir,
+        "android-preview",
+        "1.0.0",
+        include_bytes!("../../../java/android-preview/openidea-android-preview.jar"),
+    )
+}' \
+  'pub fn android_preview_jar(_data_dir: &Path) -> Option<PathBuf> {
+    None
+}'
+# Its test compares the extracted jar with the embedded one.
+perl -0pi -e 's/\n    #\[test\]\n    fn android_preview_jar_installs_and_matches_embedded_bytes\(\) \{.*?\n    \}\n/\n/s' "$sdk_java"
+! grep -rn 'openidea-android-preview\.jar' "$src/crates" "$src/src-tauri" || fail "something still embeds the Android Preview jar"
+rm -f "$src/java/android-preview/openidea-android-preview.jar"
+replace "$src/crates/ide-android-preview/src/engine.rs" \
+  '    emit: Emit,
+) -> IdeResult<InstalledEngine> {' \
+  '    emit: Emit,
+) -> IdeResult<InstalledEngine> {
+    if true {
+        return Err(IdeError::unavailable("Android Preview is turned off in this build"));
+    }'
+fi
+
+# 7. No OpenIDEA account (0.1.63+: sign-in, plugin reviews and news from upstream's service).
+#    Upstream turns it on only in its own release builds (OPENIDEA_CLOUD_URL at compile time) and
+#    in debug builds (its staging service); here it stays off whatever the build environment says.
+#    binary-hosts holds the release if the app names openidea.sh anyway (vet/binary-deny.txt).
+if [ -d "$src/crates/ide-account" ]; then
+replace "$src/crates/ide-account/src/lib.rs" \
+  '    option_env!("OPENIDEA_CLOUD_URL").map(str::trim).filter(|url| !url.is_empty()).or(DEVELOPMENT_SERVICE)' \
+  '    None'
+perl -0pi -e 's/\n#\[cfg\(debug_assertions\)\]\nconst DEVELOPMENT_SERVICE: Option<&str> = Some\("[^"]*"\);\n#\[cfg\(not\(debug_assertions\)\)\]\nconst DEVELOPMENT_SERVICE: Option<&str> = None;\n/\n/' "$src/crates/ide-account/src/lib.rs"
+! grep -nE 'openidea\.sh|OPENIDEA_CLOUD_URL"|DEVELOPMENT_SERVICE' "$src/crates/ide-account/src/lib.rs" || fail "the account service is still configured in ide-account"
+fi
+
+echo "patched: OpenIDEA account off; iroh pairing and P2P off (no relays); updater off; plugins and remote servers from ${releases}/openidea-v${version}; java-analyzer removed (JDT LS); Android Preview off"

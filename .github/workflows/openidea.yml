@@ -58,6 +58,7 @@ jobs:
     permissions:
       contents: read
       actions: write # cancel superseded runs
+      checks: read # read older runs' vet keys (annotations)
     outputs:
       build: ${{ steps.check.outputs.build }}
       plugins_only: ${{ steps.check.outputs.plugins_only }}
@@ -138,6 +139,25 @@ jobs:
               plugins_only=true vet=true base="$sha"
             fi
           fi
+          # What this run would vet: upstream's commit and base, the plugins' commits, and our
+          # scripts. A scheduled run that finds an older run still waiting for review of the same
+          # key leaves that one be (instead of replacing it with an identical review) and stops.
+          key="$(printf '%s\n' "$GITHUB_SHA" "$tag" "$sha" "$base" "$plugins_only" "$extras" | sha256sum | cut -c1-32)"
+          if [ "$vet" = true ] && [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            while read -r id number; do
+              jobs="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100")"
+              [ "$(jq '[.jobs[] | select(.name == "Approve vetted source" and .status == "waiting")] | length' <<< "$jobs")" != 0 ] || continue
+              check_id="$(jq -r '.jobs[] | select(.name == "Check upstream") | .id' <<< "$jobs")"
+              if grep -qxF "$key" < <(gh api "repos/$GITHUB_REPOSITORY/check-runs/$check_id/annotations" \
+                --jq '.[] | select(.title == "vet key") | .message'); then
+                echo "::notice::run #$number is already waiting for review of this change; nothing new to vet"
+                build=false vet=false plugins_only=false
+                break
+              fi
+            done < <(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/openidea.yml/runs?status=waiting&per_page=100" \
+              --jq ".workflow_runs[] | select(.id < $GITHUB_RUN_ID) | \"\\(.id) \\(.run_number)\"")
+          fi
+          [ "$vet" != true ] || echo "::notice title=vet key::$key"
           {
             echo "build=$build"
             echo "plugins_only=$plugins_only"
@@ -869,7 +889,7 @@ jobs:
           [ -z "$prev" ] || old=(--old "$prev" --old-label "release $PREVIOUS")
           python3 -I scripts/openidea/binary_hosts.py --new app/OpenIDEA_*.zip "${old[@]}" \
             --allow scripts/openidea/vet/egress-allowlist.txt --allow scripts/openidea/vet/runtime-egress-allowlist.txt \
-            --out binary-hosts | tee -a "$GITHUB_OUTPUT"
+            --deny scripts/openidea/vet/binary-deny.txt --out binary-hosts | tee -a "$GITHUB_OUTPUT"
           cat binary-hosts/binary-hosts.md >> "$GITHUB_STEP_SUMMARY"
       - name: Hold
         id: hold

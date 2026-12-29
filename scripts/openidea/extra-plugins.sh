@@ -74,7 +74,8 @@ vet)
     init_for "$src" "$commit"
     git -C "$src" fetch -q --depth 1 "https://github.com/$repo.git" "$commit" ${base:+"$base"}
     git -C "$src" -c advice.detachedHead=false checkout -q "$commit"
-    python3 -I "$here/vet.py" --repo "$src" --head "$commit" ${base:+--base "$base"} --config "$here/vet" --out "$o" >/dev/null
+    python3 -I "$here/vet.py" --repo "$src" --head "$commit" ${base:+--base "$base"} --config "$here/vet" --out "$o" \
+      --sdk-git "$UPSTREAM_GIT" >/dev/null
     python3 -I "$here/vet_supply.py" --repo "$src" --head "$commit" ${base:+--base "$base"} --config "$here/vet" --out "$o" \
       --sdk-git "$UPSTREAM_GIT" --all-lockfiles >/dev/null
     code=0
@@ -83,7 +84,7 @@ vet)
     [ "$code" -le "$deps" ] || deps="$code"
     # Advisories with a fix in range: lockfile-only updates, checked like any upgrade, the same as
     # upstream's. The build falls back to the plugin's own lockfiles if it fails with them.
-    if ! SHA="$commit" ALL_LOCKFILES=1 "$here/vet-fixes.sh" "$src" "$osv" "$o" >/dev/null; then
+    if ! SHA="$commit" ALL_LOCKFILES=1 SDK_GIT="$UPSTREAM_GIT" "$here/vet-fixes.sh" "$src" "$osv" "$o" >/dev/null; then
       echo "::warning::$label: the dependency fixes failed; it is built with its own lockfiles"
       : > "$o/lock-updates.patch"
       printf '## Dependency fixes beyond upstream\n\nNone: working them out failed (see the vet log).\n' > "$o/lock-updates.md"

@@ -11,6 +11,8 @@ helpers="$(cd "${2:?helpers dir}" && pwd)"
 
 n=0
 while read -r jar; do
+  # patch.sh deletes the jars of features it turns off (Android Preview): nothing embeds them.
+  [ -e "$src/$jar" ] || { echo "skipped $jar (removed by patch.sh)"; continue; }
   [ -f "$helpers/$jar" ] || { echo "upstream commits $jar, which we don't rebuild: update the java-helpers job" >&2; exit 1; }
   cp "$helpers/$jar" "$src/$jar"
   echo "replaced $jar ($(shasum -a 256 "$src/$jar" | cut -c1-16)…)"

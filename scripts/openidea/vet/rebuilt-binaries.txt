@@ -1,5 +1,17 @@
 # Binaries upstream commits that we never ship: we rebuild them from source or they're removed.
-java/*.jar
+# Listed one by one (fnmatch's * also matches /): a new jar upstream commits must show up as a
+# binary finding, not pass as one we rebuild.
+# Rebuilt by build-java-helpers.sh
+java/java-build/openidea-java-build.jar
+java/java-usages/openidea-java-usages.jar
+java/jdbc-bridge/openidea-jdbc-bridge.jar
+java/junit-runner/openidea-junit-runner.jar
+java/jvm-inspect/openidea-jvm-inspect.jar
+java/kotlin-bridge/openidea-kotlin-bridge.jar
+# Rebuilt by build-lombok.sh (named by Lombok's version)
+java/lombok/lombok-*.jar
+# Deleted by patch.sh (Android Preview is off)
+java/android-preview/openidea-android-preview.jar
 plugins/official/*/dist/plugin.wasm
 # Windows-only (conpty), not in macOS builds
 *.exe

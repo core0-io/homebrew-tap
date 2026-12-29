@@ -7,7 +7,9 @@
 # Writes <out>/deps.json and <out>/deps.md. Exit 0: nothing holds the release. Exit 10: an
 # unaccepted advisory scored 7.0+ (needs approval). Exit 20: a known-malicious package (MAL-),
 # which blocks the release outright. Lockfiles of tests and fixtures are not scanned: we don't
-# build them.
+# build them. An npm package that only devDependencies bring in (test, lint and build tools,
+# pnpm_dev_only.py) is listed as dev-only and doesn't hold: the front end is bundled from what
+# `dependencies` reach. A malicious one still blocks: dev tools run during the build.
 set -euo pipefail
 
 osv="${1:?osv-scanner binary}"
@@ -37,7 +39,17 @@ fi
 "$osv" scan source --format json "${args[@]}" > "$out/osv.json" 2> "$out/osv.log" || [ $? -eq 1 ]
 
 grep -v '^#' "$accepted" | awk 'NF {print $1}' > "$out/accepted.txt"
-jq --arg up "$up/" --rawfile acc "$out/accepted.txt" '
+# {lockfile: [name@version only devDependencies reach]} for the pnpm lockfiles scanned.
+pnpm_locks=()
+for ((i = 1; i < ${#args[@]}; i += 2)); do
+  case "${args[$i]}" in *pnpm-lock.yaml) pnpm_locks+=("${args[$i]#"$up/"}") ;; esac
+done
+if [ "${#pnpm_locks[@]}" -gt 0 ]; then
+  (cd "$up" && python3 -I "$(cd "$(dirname "$0")" && pwd)/pnpm_dev_only.py" "${pnpm_locks[@]}") > "$out/dev-only.json"
+else
+  echo '{}' > "$out/dev-only.json"
+fi
+jq --arg up "$up/" --rawfile acc "$out/accepted.txt" --slurpfile dev "$out/dev-only.json" '
   ($acc | split("\n") | map(select(length > 0))) as $accepted
   | [.results[]? | (.source.path | ltrimstr($up)) as $file | .packages[]? | .package as $p | (.vulnerabilities // []) as $vulns
      | .groups[]? | .ids as $ids
@@ -46,7 +58,8 @@ jq --arg up "$up/" --rawfile acc "$out/accepted.txt" '
                  | .ranges[]?.events[]? | .fixed // empty] | unique | join(", ") | select(. != "") // null)}]
   | group_by(.ids[0] + .package) | map(.[0] + {files: map(.file)} | del(.file))
   | map(. + {malicious: any(.ids[]; startswith("MAL-")), accepted: any(.ids[]; IN($accepted[]))})
-  | map(. + {holds: (.malicious or ((.score // 0) >= 7 and (.accepted | not)))})
+  | map(. as $a | . + {dev_only: ($a.ecosystem == "npm" and all($a.files[]; ($dev[0][.] // []) | index($a.package) != null))})
+  | map(. + {holds: (.malicious or ((.score // 0) >= 7 and (.accepted | not) and (.dev_only | not)))})
   | sort_by(-(.score // 0))' "$out/osv.json" > "$out/deps.json"
 
 {
@@ -59,7 +72,7 @@ jq --arg up "$up/" --rawfile acc "$out/accepted.txt" '
   if [ "$(jq length "$out/deps.json")" -gt 0 ]; then
     echo "| | Score | Advisory | Package | Lockfiles |"
     echo "|---|---|---|---|---|"
-    jq -r '.[] | "| \(if .malicious then "🛑 malicious" elif .holds then "⚠️ needs approval" elif .accepted then "accepted" else "" end) | \(.score // "–") | \(.ids|join(", ")) | `\(.package)` | \(.files|length) |"' "$out/deps.json"
+    jq -r '.[] | "| \(if .malicious then "🛑 malicious" elif .holds then "⚠️ needs approval" elif .accepted then "accepted" elif .dev_only then "dev-only" else "" end) | \(.score // "–") | \(.ids|join(", ")) | `\(.package)` | \(.files|length) |"' "$out/deps.json"
   fi
 } > "$out/deps.md"
 

@@ -30,7 +30,8 @@ other finding needs a person's approval before anything is built):
   binary        executable binaries (Mach-O, ELF, PE, wasm, jar/class) added or changed
   critical      a change under critical-paths.txt (signature checks, sandbox, updaters, SSH, ...)
 In full mode process/network/native/embed/build-time are counted per crate, not listed.
-Egress and obfuscation findings in test-only files (tests.rs, *_tests.rs, test vectors), and any
+Egress and obfuscation findings in test-only files (test.rs, tests.rs, *_test.rs, *-test.c and the like,
+test vectors), obfuscation matches in comments, and any
 finding in a front-end module that is only imported under `import.meta.env.DEV` (left out of
 production builds), are listed without holding the build.
 An IDE adds these * patterns by the hundred each release; holding on them would bury the few
@@ -65,13 +66,17 @@ RULES = {
     "tls": R(r"danger_accept_invalid|accept_invalid_(certs|hostnames)|dangerous\(\)|ServerCertVerifier|NoCertificateVerification"
              r"|SSL_VERIFY_NONE|verify_mode\s*\(\s*SslVerifyMode::NONE|rejectUnauthorized\s*:\s*false|NODE_TLS_REJECT_UNAUTHORIZED"
              r"|InsecureSkipVerify|check_hostname\s*=\s*False|StrictHostKeyChecking\s*=?\s*no|UserKnownHostsFile\s*=?\s*/dev/null"),
-    "secrets": R(r"\.ssh/|id_(rsa|ed25519|ecdsa)\b|\.aws/|\.kube/config|\.docker/config|\.netrc|\.npmrc|\.git-credentials|gnupg"
-                 r"|Keychains?/|find-(generic|internet)-password|SecItemCopyMatching|Login Data|Cookies\b|Local State|wallet"
+    "secrets": R(r"(?<!\\)\.(ssh/|aws/|kube/config|docker/config|netrc|npmrc|git-credentials)|id_(rsa|ed25519|ecdsa)\b|gnupg"
+                 r"|Keychains?/|find-(generic|internet)-password|SecItemCopyMatching|Login Data|Local State|wallet"
+                 # Browser cookie stores (Chrome's <profile>/Cookies, Safari's Cookies.binarycookies), not
+                 # identifiers like RequestCookies or a "Cookies" label.
+                 r"|[/\\]Cookies\b|join\(\s*[\"']Cookies[\"']\s*\)|Cookies\.binarycookies"
                  r"|env::var(_os)?\(\s*\"[A-Z_]*(TOKEN|SECRET|PASSWORD|AWS_|GITHUB_|NPM_|API_KEY)[A-Z_]*\""),
     "persistence": R(r"LaunchAgents|LaunchDaemons|launchctl|crontab|[~/\"\'`]\.(bash_profile|bashrc|zshrc|zprofile|profile)\b"
                      r"|LoginItems|SMAppService|SMLoginItem|systemd/user|autostart/|CurrentVersion\\\\Run"),
     "obfuscation": R(r"[\"'][A-Za-z0-9+/]{160,}={0,2}[\"']|[\"'][0-9a-fA-F]{128,}[\"']|(\\x[0-9a-fA-F]{2}){16,}"
-                     r"|from_utf8(_lossy)?\(\s*(&)?vec!\[\s*\d|String::from_utf8\(\s*\[\s*\d|\beval\s*\(|new\s+Function\s*\("
+                     r"|from_utf8(_lossy)?\(\s*(&)?vec!\[\s*\d|String::from_utf8\(\s*\[\s*\d|(?<![\w.$])eval\s*\(|\b(window|globalThis)\.eval\s*\("
+                     r"|new\s+Function\s*\("
                      r"|fromCharCode\s*\(\s*\d+\s*,\s*\d+|\.rev\(\)\.collect::<String>"),
     "process": R(r"Command::new|std::process|tokio::process|async_process|\bexecv?p?e?\s*\(|posix_spawn|ShellExecute|CreateProcess"
                  r"|child_process|\bspawn(Sync)?\s*\(|\bexecSync\s*\(|Deno\.run|subprocess|os\.system|osascript|AppleScript"),
@@ -85,7 +90,8 @@ RULES = {
 INVENTORY = {"process", "network", "native", "embed", "build-time"}
 LISTED_ONLY = {"process", "network", "native"}  # reported, but don't hold the build
 # Test-only by convention (Rust test modules, test vectors): nothing they name is contacted.
-TESTISH = re.compile(r"(^|/)tests\.rs$|_tests?\.rs$|(^|/)test_?vectors?(/|\.rs$)|(^|/)test-vectors?/")
+TESTISH = re.compile(r"(^|/)tests?\.rs$|[-_]tests?\.(rs|c|h|cc|cpp|js|mjs|ts|py|go)$|(^|/)test_?vectors?(/|\.rs$)"
+                     r"|(^|/)test-vectors?/")
 TESTISH_LISTED = {"egress", "ip-literal", "obfuscation"}
 # Display text, not code: URLs in translations are shown to the user.
 DISPLAY_TEXT = re.compile(r"(^|/)(locales?|i18n|lang|translations)/.*\.json$")
@@ -215,13 +221,26 @@ def rdap_owner(ip):
     return "RDAP lookup failed (" + "; ".join(errors[-3:]) + ")"
 
 
-def scan_line(path, line, allow):
+def sdk_dependency(line, sdk_git):
+    """A plugin's `openidea-plugin = { git = "<upstream>", ... }`: extra-plugins.sh points it at the
+    vetted upstream SDK before building, so the git source is never fetched."""
+    if not sdk_git:
+        return False
+    m = re.match(r'\s*openidea-plugin\s*=\s*\{[^}]*\bgit\s*=\s*"([^"]+)"', line)
+    return bool(m) and m.group(1).rstrip("/").removesuffix(".git") == sdk_git.rstrip("/").removesuffix(".git")
+
+
+def scan_line(path, line, allow, sdk_git=None):
     hits = destinations(path, line, allow)
+    comment = COMMENT.match(line)
     for rule, rx in RULES.items():
+        if rule == "obfuscation" and comment:
+            continue  # nothing in a comment runs
         m = rx.search(line)
         if m:
             hits.append((rule, m.group(0)[:80]))
-    if (path.endswith(("Cargo.toml", "package.json", "Cargo.lock")) or build_time(path)) and BUILD_LINE.search(line):
+    if ((path.endswith(("Cargo.toml", "package.json", "Cargo.lock")) or build_time(path)) and BUILD_LINE.search(line)
+            and not (path.endswith("Cargo.toml") and sdk_dependency(line, sdk_git))):
         hits.append(("build-time", BUILD_LINE.search(line).group(0)))
     # A path dependency that resolves outside the repository.
     if path.endswith("Cargo.toml"):
@@ -329,6 +348,7 @@ def main():
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--ignore-binaries", action="append", default=[], help="globs of binaries we rebuild or remove")
     ap.add_argument("--no-rdap", action="store_true", help="don't look up who holds the IP addresses found")
+    ap.add_argument("--sdk-git", help="a git source of openidea-plugin the build replaces with the vetted upstream SDK")
     a = ap.parse_args()
     allow = load_list(a.config / "egress-allowlist.txt")
     critical = load_list(a.config / "critical-paths.txt")
@@ -404,7 +424,7 @@ def main():
                     lineno += 1
                     continue
                 if is_scanned(path):
-                    for rule, detail in scan_line(path, l[1:], allow):
+                    for rule, detail in scan_line(path, l[1:], allow, a.sdk_git):
                         add(rule, path, lineno, l[1:], detail)
                 lineno += 1
         mode = f"changes {a.base[:12]}..{a.head[:12]} ({len(changed)} files)"
@@ -424,7 +444,7 @@ def main():
             for n, line in enumerate(body.splitlines(), 1):
                 if n in skip:
                     continue
-                for rule, detail in scan_line(path, line, allow):
+                for rule, detail in scan_line(path, line, allow, a.sdk_git):
                     add(rule, path, n, line, detail)
         mode = f"full tree at {a.head[:12]} ({len(files)} files), the baseline"
 
@@ -453,26 +473,45 @@ def main():
             dmd.append(f"| {mark} | `{host}` | {d.get('owner', '').replace('|', '¦')} | {where} |")
     (a.out / "destinations.md").write_text("\n".join(dmd) + "\n")
 
+    # Findings to decide on: a host named on many lines (egress) is one decision.
+    holding = (sum(f["holds"] for f in findings if f["rule"] != "egress")
+               + len({f["detail"] for f in findings if f["rule"] == "egress" and f["holds"]}))
     (a.out / "findings.json").write_text(json.dumps(
         {"mode": "diff" if a.base else "full", "base": a.base, "head": a.head, "findings": findings,
-         "holding": sum(f["holds"] for f in findings), "destinations": dests,
+         "holding": holding, "destinations": dests,
          "inventory": {k: dict(v) for k, v in inventory.items()}}, indent=1))
 
     by_rule = defaultdict(list)
     for f in findings:
         by_rule[f["rule"]].append(f)
-    holding = sum(f["holds"] for f in findings)
+    listed = sum(not f["holds"] for f in findings)
     out = [f"## Vet: {mode}", ""]
     if not findings and not inventory:
         out.append("No findings.")
     if by_rule:
-        out += [f"{holding} findings hold the build; {len(findings) - holding} are listed only.", "",
+        out += [f"{holding} findings hold the build (each egress host counts once); {listed} are listed only.", "",
                 "| Rule | Findings | Holds the build |", "|---|---|---|"]
         out += [f"| {r} | {len(v)} | {'no' if r in LISTED_ONLY else 'yes'} |" for r, v in sorted(by_rule.items())] + [""]
     order = ["ip-literal", "egress", "tls", "secrets", "persistence", "obfuscation", "binary", "critical", "build-time", "embed", "process", "network", "native"]
     for rule in order:
         items = by_rule.get(rule, [])
         if not items:
+            continue
+        if rule == "egress":
+            # One row per host: a page of documentation links is one decision, not forty.
+            hosts = defaultdict(list)
+            for f in items:
+                hosts[f["detail"]].append(f)
+            held = sum(any(f["holds"] for f in v) for v in hosts.values())
+            out += [f"### egress ({len(items)} lines, {len(hosts)} hosts, {held} holding)", "",
+                    "| Host | Lines | First | Line |", "|---|---|---|---|"]
+            for host, v in sorted(hosts.items(), key=lambda x: (not any(f["holds"] for f in x[1]), x[0])):
+                f = next((f for f in v if f["holds"]), v[0])
+                where = f"`{f['path']}:{f['line']}`" + ("" if any(g["holds"] for g in v) else f" ({f.get('note', 'listed')}, listed only)")
+                others = len({g["path"] for g in v}) - 1
+                count = f"{len(v)}" + (f" in {others + 1} files" if others else "")
+                out.append(f"| `{host}` | {count} | {where} | `{f['text'][:120].replace('|', '¦').replace('`', '´')}` |")
+            out.append("")
             continue
         out += [f"### {rule} ({len(items)}{', listed only' if rule in LISTED_ONLY else ''})", "", "| Where | Match | Line |", "|---|---|---|"]
         for f in sorted(items, key=lambda f: not f["holds"])[:150]:

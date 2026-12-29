@@ -1,0 +1,11 @@
+# Destinations patch.sh takes out of the app. binary-hosts holds the release whenever the built
+# app names one, new or not: it means a patch stopped working.
+# Upstream's account service (ide-account, 0.1.63+; patch.sh turns the account off)
+openidea.sh
+*.openidea.sh
+# Upstream's mirror (updater, remote servers) and GitHub download proxy
+cnb.cool
+*.cnb.cool
+gh-proxy.com
+# Upstream's iroh relay on Tencent Cloud (pairing and P2P are off)
+122.51.164.233
