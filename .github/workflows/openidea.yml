@@ -680,7 +680,7 @@ jobs:
     needs: [check, java-helpers]
     if: "!cancelled() && needs.check.outputs.build == 'true' && needs.java-helpers.result == 'success'"
     runs-on: macos-latest # Apple Silicon
-    timeout-minutes: 240
+    timeout-minutes: 300
     outputs:
       sha256: ${{ steps.package.outputs.sha256 }}
       rust: ${{ steps.toolchain.outputs.rust }}
@@ -725,8 +725,15 @@ jobs:
         env:
           OPENIDEA_BUILD: core0-${{ env.SHA }}
           APPLE_SIGNING_IDENTITY: "-"
+          # Upstream's release profile has codegen-units = 1: the final crate is optimised as one
+          # unit on one core. On this 3-core, 7 GB runner that took v0.1.63 past the 4 h limit
+          # (v0.1.61 took 2 h 11 m). 16 units keeps opt-level 3, thin LTO and the symbol table.
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         # With the vet's dependency fixes, or upstream's lockfiles if the build fails with them.
         run: |
+          # Memory and swap every 10 minutes, so a stalled build shows whether it was swapping.
+          ( while sleep 600; do echo "memory: $(memory_pressure | tail -1) | swap $(sysctl -n vm.swapusage)"; done ) &
+          trap 'kill $! 2>/dev/null' EXIT
           ../tap/scripts/openidea/lock-fallback.sh . "$RUNNER_TEMP/locks/lock-updates.patch" <<'EOF'
           pnpm install --frozen-lockfile
           # Our plugin key, built in: openidea.* plugins must carry its signature.
