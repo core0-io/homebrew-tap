@@ -15,7 +15,8 @@ set -euo pipefail
 osv="${1:?osv-scanner binary}"
 up="$(cd "${2:?upstream checkout}" && pwd)"
 out="${3:?output dir}"
-accepted="$(dirname "$0")/vet/accepted-advisories.txt"
+here="$(cd "$(dirname "$0")" && pwd)"
+accepted="$here/vet/accepted-advisories.txt"
 mkdir -p "$out"
 
 # ALL_LOCKFILES=1 (a plugin repository): every Cargo.lock and pnpm-lock.yaml outside tests and
@@ -45,7 +46,7 @@ for ((i = 1; i < ${#args[@]}; i += 2)); do
   case "${args[$i]}" in *pnpm-lock.yaml) pnpm_locks+=("${args[$i]#"$up/"}") ;; esac
 done
 if [ "${#pnpm_locks[@]}" -gt 0 ]; then
-  (cd "$up" && python3 -I "$(cd "$(dirname "$0")" && pwd)/pnpm_dev_only.py" "${pnpm_locks[@]}") > "$out/dev-only.json"
+  (cd "$up" && python3 -I "$here/pnpm_dev_only.py" "${pnpm_locks[@]}") > "$out/dev-only.json"
 else
   echo '{}' > "$out/dev-only.json"
 fi
