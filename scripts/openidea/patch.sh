@@ -7,7 +7,7 @@
 #
 # After this, the app downloads nothing from l0ng-ai or cnb.cool by itself:
 #   updates          -> none (Homebrew updates it)
-#   plugin index     -> our release of this version (official plugins we build and sign)
+#   plugin index     -> our plugin store, the release openidea-plugins (plugins we build and sign)
 #   openidea-server  -> our release of this version (servers we build and sign)
 #   java-analyzer    -> removed; Java uses Eclipse JDT LS
 #   iroh pairing/P2P -> off (no iroh endpoint, no relays; upstream adds its own relay on Tencent
@@ -23,7 +23,7 @@ version="${3:?version}"
 server_pubkey="${4:?server public key}"
 
 releases="https://github.com/${repo}/releases/download"
-index_url="${releases}/openidea-v${version}/plugins-index.json"
+index_url="${releases}/openidea-plugins/plugins-index.json"
 
 conf="$src/src-tauri/tauri.conf.json"
 market="$src/crates/ide-host/src/plugins/market.rs"
@@ -50,8 +50,8 @@ jq --arg k "$server_pubkey" \
 mv "$tmp" "$conf"
 [ "$(jq '.plugins.updater.endpoints | length' "$conf")" = 0 ] || fail "updater endpoints still set"
 
-# 2. Plugin marketplace: this version's index on our release, listing only the official plugins
-#    we built from this commit and signed.
+# 2. Plugin marketplace: the index of our plugin store, listing only the plugins we built from
+#    vetted source and signed (each package says which plugin API versions it loads in).
 replace "$market" \
   'pub const OFFICIAL_INDEX: &str = "https://github.com/l0ng-ai/openidea/releases/latest/download/plugins-index.json";' \
   "pub const OFFICIAL_INDEX: &str = \"${index_url}\";"
@@ -83,6 +83,11 @@ tools="$src/crates/ide-tools/src/registry.rs"
 # Its [[language-servers]] entry and that entry's initialization-options, up to jdtls's entry.
 perl -0pi -e 's/# java-analyzer: a native Java server.*?\n(?=\[\[language-servers\]\]\nname = "jdtls")//s' "$java"
 ! grep -q 'java-analyzer' "$java" || fail "java-analyzer still in $java"
+# Since 0.1.63 it's also the Spring Boot configuration server in yaml.toml: its entry, with
+# the comment above it.
+yaml="$src/languages/yaml.toml"
+perl -0pi -e 's/\n*# java-analyzer, where it is .*?\ninstall-hint = "[^"\n]*java-analyzer[^"\n]*"\n?/\n/s' "$yaml"
+! grep -rq 'java-analyzer' "$src/languages" || fail "java-analyzer still in $(grep -rl 'java-analyzer' "$src/languages" | tr '\n' ' ')"
 # jdtls was its fallback; now it's the server.
 replace "$java" $'name = "jdtls"\nfallback = true\n' $'name = "jdtls"\n'
 # The tool registry's download entry, so the IDE never offers to install it.
@@ -120,8 +125,10 @@ replace "$src/crates/ide-core/src/settings.rs" \
   'Self { relay_urls: "https://122.51.164.233".to_string() }' 'Self { relay_urls: String::new() }'
 replace "$src/src/features/settings/model/schema.ts" \
   'mobile: { relayUrls: "https://122.51.164.233" },' 'mobile: { relayUrls: "" },'
-for f in src/features/settings/pages/tools.tsx src/platform/locales/text/en.json src/platform/locales/text/zh.json; do
-  perl -pi -e 's/Defaults to the built-in relay \(https:\/\/122\.51\.164\.233\)/Pairing is turned off in this build/g; s/默认使用内置中继（https:\/\/122\.51\.164\.233）/此版本已关闭配对/g' "$src/$f"
+# Every locale (the English text is each file's key, so they all need the English rewrite); other
+# languages' translations, like Italian's from 0.1.64, just lose the address.
+for f in "$src/src/features/settings/pages/tools.tsx" "$src"/src/platform/locales/text/*.json; do
+  perl -pi -e 's/Defaults to the built-in relay \(https:\/\/122\.51\.164\.233\)/Pairing is turned off in this build/g; s/默认使用内置中继（https:\/\/122\.51\.164\.233）/此版本已关闭配对/g; s/\s*[(（]https:\/\/122\.51\.164\.233[)）]//g' "$f"
 done
 ! grep -rnF '122.51.164.233' "$src/crates" "$src/src" "$src/src-tauri" || fail "the OpenIDEA relay is still named in the app"
 # The updater's mirror on cnb.cool (unused: the updater is off), so the app doesn't name it at all.
@@ -129,7 +136,10 @@ replace "$src/src-tauri/src/commands/window.rs" \
   'const CNB_ENDPOINT: &str = "https://cnb.cool/l0ng-ai/openidea/-/releases/latest/download/latest.json";' \
   'const CNB_ENDPOINT: &str = "";'
 # (The app binary's host scan, binary-hosts, shows anything else that still names it.)
-! grep -nF 'cnb.cool' "$src/src-tauri/src/commands/window.rs" "$server" || fail "cnb.cool still named in the app"
+# Code only: from 0.1.64 its tests and a doc comment name it, and neither is built into the app.
+for f in "$src/src-tauri/src/commands/window.rs" "$server"; do
+  ! sed -n '1,/#\[cfg(test)\]/p' "$f" | grep -vE '^\s*//' | grep -nF 'cnb.cool' || fail "cnb.cool still named in $f"
+done
 
 # 6. No Android Preview (0.1.62+). It embeds a helper jar upstream commits pre-built
 #    (java/android-preview) and, when first used, downloads Google's layoutlib engine from
@@ -197,4 +207,4 @@ if [ -f "$src/crates/ide-host/src/ops/go_playground.rs" ]; then
 ' ''
 fi
 
-echo "patched: Go Playground sharing off; OpenIDEA account off; iroh pairing and P2P off (no relays); updater off; plugins and remote servers from ${releases}/openidea-v${version}; java-analyzer removed (JDT LS); Android Preview off"
+echo "patched: Go Playground sharing off; OpenIDEA account off; iroh pairing and P2P off (no relays); updater off; plugins from ${releases}/openidea-plugins; remote servers from ${releases}/openidea-v${version}; java-analyzer removed (JDT LS); Android Preview off"
