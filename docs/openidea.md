@@ -187,6 +187,12 @@ holds the release in the `openidea-vet` environment (`approve-release`) until a 
 job's summary. The front end is stored compressed in the binary and isn't read here; its code and
 packages are covered by the vet.
 
+The compiler packs strings end to end, so a host read out of the binary can carry the start of the
+string after it. The scan trims that back to the domain (`prettier.ionodeNode.js` is
+`prettier.io`), and a host whose exact text was already in the previous release's executables isn't
+new: it only reads as new because its neighbour changed (0.1.64's
+`dns.iroh.link.staging-dns.iroh.link`).
+
 ## Not covered
 
 - **Language servers and tools** that the IDE offers to install come from each project's own official
