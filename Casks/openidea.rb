@@ -1,6 +1,6 @@
 cask "openidea" do
-  version "0.1.61"
-  sha256 "01b6cc4626705c234b7bcc43d5e09b7f0380729efc824637a0f6521c3189f320"
+  version "0.1.64"
+  sha256 "e2adb7d61e8331bddefa26cb6ecfdc5eb86451cfc2e87af3c037119efe658c56"
 
   url "https://github.com/core0-io/homebrew-tap/releases/download/openidea-v#{version}/OpenIDEA_#{version}_aarch64.app.zip"
   name "OpenIDEA"
