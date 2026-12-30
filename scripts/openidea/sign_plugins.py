@@ -1,20 +1,29 @@
 #!/usr/bin/env python3
-"""Signs the official plugin packages with our key, in a job that runs nothing built from upstream.
+"""Signs the plugin packages with our key, in a job that runs nothing built from upstream, and puts
+together the plugin store's index and manifest (plugin_store.py).
 
   sign_plugins.py --in <dir> --out <dir> --key <seed-file> --public <base64> --download-base <url>
+                  --plan <json> --extras <json> --store <dir> --built-for <text> --run <url>
                   --publisher openidea=OpenIDEA [--publisher <id>=<name> ...]
   sign_plugins.py --selftest <dir>      (checks the BLAKE3 digests of signed packages against their index)
 
-The build job packs each plugin and writes the index with a throwaway key, using upstream's
-openidea-plugin tool. This script then, for each package:
+The build job packs each plugin it rebuilt and writes their index with a throwaway key, using
+upstream's openidea-plugin tool (<in>; empty when every plugin was reused). This script then, for
+each new package:
   - reads plugin.toml for the id and version: <publisher>.<name> for an allowed publisher (the
-    official plugins' openidea, and the publishers of extra-plugins.txt), in <id>-<version>.oiplugin;
+    publishers of extra-plugins.txt and marketplace-plugins.txt), in <id>-<version>.oiplugin;
   - recomputes the package digest from the package's own files (BLAKE3 over the sorted paths and
     contents, as ide-extension does), and requires the index to list exactly that digest;
   - signs "openidea-plugin/1\\n<id>\\n<version>\\n<digest>" with Ed25519 (openssl) and verifies it;
   - rewrites the package with our SIGNATURE.json.
-The index's publishers are replaced by the allowed ones, all with our key. Every index entry must match a package one for one,
-and must download from our release.
+  - matches it to the plugin of the plan it was built for (by id, or for a repository of
+    extra-plugins.txt by its publisher), which must be one the plan rebuilt.
+Each plugin the plan reuses comes from the store (<store>/plugins.json, the manifest the plan read,
+and its package): the package must have the SHA-256 the plan and the manifest record, its digest
+must be the manifest's index entry's, and its SIGNATURE.json must verify with our key.
+The index's publishers are replaced by the allowed ones, all with our key. Every index entry must
+match a package one for one, and must download from the store. <out> gets every package, the index
+and the store's new manifest (plugins.json).
 
 The digest is recomputed here, so the key never signs a digest the build job just asserts: only
 the content of the package we publish. Only the standard library and openssl are used.
@@ -22,6 +31,7 @@ the content of the package we publish. Only the standard library and openssl are
 
 import argparse
 import base64
+import hashlib
 import json
 import re
 import subprocess
@@ -138,6 +148,21 @@ def openssl(*args, data=None):
     return subprocess.run(["openssl", *args], input=data, capture_output=True, check=True).stdout
 
 
+def sha256_file(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def publisher_of(pid, version, name, allowed):
+    m = re.fullmatch(r"([a-z0-9][a-z0-9-]*)\.[a-z0-9][a-z0-9.-]*", pid)
+    if not m or not re.fullmatch(r"[0-9A-Za-z.+-]+", version):
+        raise SystemExit(f"{name}: unexpected id or version {pid!r} {version!r}")
+    if m.group(1) not in allowed:
+        raise SystemExit(f"{name}: publisher {m.group(1)!r} is not allowed")
+    if name != f"{pid}-{version}.oiplugin":
+        raise SystemExit(f"{name}: should be named {pid}-{version}.oiplugin")
+    return m.group(1)
+
+
 def sign_all(a):
     seed = base64.b64decode(Path(a.key).read_text().strip())
     if len(seed) != 32:
@@ -153,25 +178,28 @@ def sign_all(a):
         pub_der = work / "pub.der"
         pub_der.write_bytes(openssl("pkey", "-inform", "DER", "-in", str(der), "-pubout", "-outform", "DER"))
 
-        src, out = Path(a.input), Path(a.out)
+        def verify(message, sig):
+            (work / "msg").write_bytes(message)
+            (work / "sig").write_bytes(sig)
+            openssl("pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey", str(pub_der), "-rawin",
+                    "-in", str(work / "msg"), "-sigfile", str(work / "sig"))
+
+        src, out, store = Path(a.input), Path(a.out), Path(a.store)
         out.mkdir(parents=True, exist_ok=True)
-        index = json.loads((src / "plugins-index.json").read_text())
-        entries = {(e["id"], e["version"]): e for e in index["plugins"]}
-        if len(entries) != len(index["plugins"]):
-            raise SystemExit("index lists a plugin version twice")
+        plan = json.loads(Path(a.plan).read_text())["plugins"]
+        extras = {(e.get("key") or e["repo"]): e for e in json.loads(Path(a.extras).read_text())}
         base = a.download_base.rstrip("/")
-        seen, used = set(), set()
+        built_index = json.loads((src / "plugins-index.json").read_text()) if (src / "plugins-index.json").is_file() else {"plugins": []}
+        entries = {(e["id"], e["version"]): e for e in built_index["plugins"]}
+        if len(entries) != len(built_index["plugins"]):
+            raise SystemExit("index lists a plugin version twice")
+        index_entries, manifest, used, seen = [], {}, set(), set()
+
+        # Rebuilt plugins: sign what the build job packed.
         for path in sorted(src.glob("*.oiplugin")):
             files = read_package(path)
             pid, version = manifest_of(files)
-            m = re.fullmatch(r"([a-z0-9][a-z0-9-]*)\.[a-z0-9][a-z0-9.-]*", pid)
-            if not m or not re.fullmatch(r"[0-9A-Za-z.+-]+", version):
-                raise SystemExit(f"{path.name}: unexpected id or version {pid!r} {version!r}")
-            publisher = m.group(1)
-            if publisher not in a.publishers:
-                raise SystemExit(f"{path.name}: publisher {publisher!r} is not allowed")
-            if path.name != f"{pid}-{version}.oiplugin":
-                raise SystemExit(f"{path.name}: should be named {pid}-{version}.oiplugin")
+            publisher = publisher_of(pid, version, path.name, a.publishers)
             entry = entries.get((pid, version))
             if entry is None:
                 raise SystemExit(f"{path.name}: not in the index")
@@ -179,28 +207,87 @@ def sign_all(a):
                 raise SystemExit(f"{path.name}: the index's digest is not the package's")
             if entry["download"] != f"{base}/{path.name}" or entry.get("publisher") != publisher:
                 raise SystemExit(f"{path.name}: index entry points elsewhere ({entry['download']}, {entry.get('publisher')})")
+            # The plugin of the plan it was built for: by id (registry plugins), else the one
+            # repository of extra-plugins.txt with its publisher.
+            keys = [k for k in plan if k == pid] or \
+                   [k for k, e in extras.items() if k in plan and not e.get("id") and e["publisher"] == publisher]
+            if len(keys) != 1 or plan[keys[0]]["reuse"]:
+                raise SystemExit(f"{path.name}: no plugin of this run's plan was rebuilt as it")
+            key = keys[0]
+            if key in manifest:
+                raise SystemExit(f"{path.name}: a second package for {key}")
             message = f"openidea-plugin/1\n{pid}\n{version}\n{entry['digest']}".encode()
-            msg = work / "msg"
-            msg.write_bytes(message)
-            sig = openssl("pkeyutl", "-sign", "-keyform", "DER", "-inkey", str(der), "-rawin", "-in", str(msg))
-            sig_file = work / "sig"
-            sig_file.write_bytes(sig)
-            openssl("pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey", str(pub_der), "-rawin", "-in", str(msg), "-sigfile", str(sig_file))
+            (work / "msg").write_bytes(message)
+            sig = openssl("pkeyutl", "-sign", "-keyform", "DER", "-inkey", str(der), "-rawin", "-in", str(work / "msg"))
+            verify(message, sig)
             signature = {"publisher": publisher, "key": pub, "signature": base64.b64encode(sig).decode()}
             with zipfile.ZipFile(out / path.name, "w", zipfile.ZIP_DEFLATED) as z:
                 for name in sorted(files):
                     if name != SIGNATURE_FILE:
                         z.writestr(name, files[name])
                 z.writestr(SIGNATURE_FILE, json.dumps(signature, indent=2))
+            e = extras[key]
+            manifest[key] = {"id": pid, "version": version, "file": path.name, "sha256": sha256_file(out / path.name),
+                             "build_key": plan[key]["build_key"],
+                             "source": {"repo": e["repo"], "commit": e["commit"], "subdir": e.get("subdir", "")},
+                             "built_for": a.built_for, "run": a.run, "entry": entry}
+            index_entries.append(entry)
             seen.add((pid, version))
             used.add(publisher)
             print(f"signed {pid} {version} as {publisher}")
         if seen != set(entries):
             raise SystemExit(f"index entries without a package: {sorted(set(entries) - seen)}")
-        index["publishers"] = [{"id": p, "name": n, "keys": [{"key": pub, "revoked": False}]}
-                               for p, n in a.publishers.items() if p in used]
+
+        # Reused plugins: the store's packages, checked again.
+        reused = [k for k, p in plan.items() if p["reuse"]]
+        stored = {}
+        if reused:
+            stored = json.loads((store / "plugins.json").read_text())["plugins"]
+        for key in reused:
+            m = stored.get(key)
+            if not m or m.get("build_key") != plan[key]["build_key"] or m.get("sha256") != plan[key]["sha256"]:
+                raise SystemExit(f"{key}: the store's manifest doesn't record the package the plan reuses")
+            path = store / m["file"]
+            if sha256_file(path) != m["sha256"]:
+                raise SystemExit(f"{m['file']}: not the package the store's manifest records")
+            files = read_package(path)
+            pid, version = manifest_of(files)
+            publisher = publisher_of(pid, version, path.name, a.publishers)
+            entry = m["entry"]
+            if (pid, version) != (m["id"], m["version"]) or (entry["id"], entry["version"]) != (pid, version):
+                raise SystemExit(f"{m['file']}: the manifest says {m['id']} {m['version']}")
+            if (pid, version) in seen:
+                raise SystemExit(f"{m['file']}: {pid} {version} was also rebuilt")
+            if entry["digest"] not in set(candidates(files)):
+                raise SystemExit(f"{m['file']}: the manifest's digest is not the package's")
+            if entry["download"] != f"{base}/{path.name}" or entry.get("publisher") != publisher:
+                raise SystemExit(f"{m['file']}: manifest entry points elsewhere ({entry['download']}, {entry.get('publisher')})")
+            sig = json.loads(files[SIGNATURE_FILE])
+            if sig.get("publisher") != publisher or sig.get("key") != pub:
+                raise SystemExit(f"{m['file']}: not signed with our key as {publisher}")
+            verify(f"openidea-plugin/1\n{pid}\n{version}\n{entry['digest']}".encode(), base64.b64decode(sig["signature"]))
+            (out / path.name).write_bytes(path.read_bytes())
+            manifest[key] = m
+            index_entries.append(entry)
+            seen.add((pid, version))
+            used.add(publisher)
+            print(f"reused {pid} {version} (built for {m['built_for']})")
+
+        missing = sorted(set(plan) - set(manifest))
+        for key in missing:
+            print(f"::warning::{key}: no package (it didn't build); it is not in the store")
+        if not index_entries:
+            raise SystemExit("no plugins to publish")
+        index = {
+            "format": built_index.get("format", 1),
+            "publishers": [{"id": p, "name": n, "keys": [{"key": pub, "revoked": False}]}
+                           for p, n in a.publishers.items() if p in used],
+            "plugins": sorted(index_entries, key=lambda e: e["id"]),
+            "revoked": [],
+        }
         (out / "plugins-index.json").write_text(json.dumps(index, indent=2, ensure_ascii=False) + "\n")
-        print(f"{len(seen)} plugins signed; index lists {', '.join(sorted(used))}, all with key {pub}")
+        (out / "plugins.json").write_text(json.dumps({"format": 1, "plugins": manifest}, indent=2, ensure_ascii=False) + "\n")
+        print(f"{len(index_entries)} plugins ({len(reused)} reused); index lists {', '.join(sorted(used))}, all with key {pub}")
     finally:
         der.unlink(missing_ok=True)
 
@@ -225,13 +312,18 @@ def main():
     ap.add_argument("--key")
     ap.add_argument("--public")
     ap.add_argument("--download-base")
+    ap.add_argument("--plan")
+    ap.add_argument("--extras")
+    ap.add_argument("--store")
+    ap.add_argument("--built-for")
+    ap.add_argument("--run")
     ap.add_argument("--publisher", action="append", default=[], help="<id>=<display name>, allowed to publish")
     a = ap.parse_args()
     a.publishers = dict(p.split("=", 1) for p in a.publisher)
     if a.selftest:
         return selftest(a.selftest)
-    if not all((a.input, a.out, a.key, a.public, a.download_base, a.publishers)):
-        ap.error("--in, --out, --key, --public, --download-base and --publisher are required")
+    if not all((a.input, a.out, a.key, a.public, a.download_base, a.plan, a.extras, a.store, a.built_for, a.run, a.publishers)):
+        ap.error("--in, --out, --key, --public, --download-base, --plan, --extras, --store, --built-for, --run and --publisher are required")
     sign_all(a)
     return 0
 

@@ -18,11 +18,17 @@ the run fails. Then, from that exact commit, with upstream's toolchain versions 
 | Asset | What it is |
 |---|---|
 | `OpenIDEA_<v>_aarch64.app.zip` | the app, for the cask |
-| `openidea.*.oiplugin` + `plugins-index.json` | the official plugins (upstream `plugins/official`), compiled from source and signed with our plugin key. Upstream commits pre-built `.wasm` files; we delete them and rebuild. |
 | `openidea-server-<os>-<arch>.gz` + `.sig` | **opt-in** (`-f build_servers=true`, or repo variable `OPENIDEA_BUILD_SERVERS=true`): the server the app installs on remote hosts for remote development (SSH, dev containers), signed with our server key. Without it, remote development reports "no verified openidea-server"; the app never downloads upstream's. |
 | *(embedded, not separate assets)* | the 7 Java helper jars upstream commits pre-built under `java/` and compiles into the app and server: 6 rebuilt with upstream's own `build.py` against JDT LS and Maven from Eclipse and Apache (checksums verified), plus the patched Lombok agent rebuilt from projectlombok/lombok v1.18.48 and pinned PR commits. Each release says whether our jars match upstream's byte for byte. |
 
 Everything gets build provenance and goes into `SHA256SUMS`, as release `openidea-v<version>`.
+
+Plugins go to the **plugin store** instead, the release
+[`openidea-plugins`](../../../releases/tag/openidea-plugins), shared by every app version (see
+[Plugins](#plugins)): the newest signed `<id>-<version>.oiplugin` of each plugin we follow, the
+`plugins-index.json` the app reads, and `plugins.json`, the store's manifest. Each has build
+provenance, and the store's `SHA256SUMS` lists them. Releases up to 0.1.63 carry their own copies,
+which their apps read and which are no longer updated.
 
 ## Changes from upstream
 
@@ -31,7 +37,7 @@ After the patch, the app downloads nothing from l0ng-ai or cnb.cool by itself:
 | | Upstream | Ours |
 |---|---|---|
 | Updates | self-updates from GitHub or the cnb.cool mirror | disabled; `brew upgrade` |
-| Plugin marketplace | upstream index: 18 official plus ~350 community plugins from ~130 publishers | this version's official plugins only, signed with our key, which is built into the app |
+| Plugin marketplace | upstream index: ~350 community plugins from ~130 publishers | our plugin store: only the plugins we chose, built from source and signed with our key, which is built into the app |
 | Remote-dev server | upstream binary from GitHub or cnb.cool | our build when enabled, checked against our key, which is built into the app; otherwise none |
 | Java language server | java-analyzer, downloaded from `l0ng-ai/java-analyzer` (no license), with Eclipse JDT LS as fallback | Eclipse JDT LS (open source, EPL-2.0, from download.eclipse.org); debugging via Microsoft java-debug (EPL) |
 
@@ -100,18 +106,29 @@ For every plugin:
 - it's signed with our key under its own publisher id (the prefix of its plugin id), in the
   same isolated signing job.
 
-A plugin that can't be resolved or doesn't build against a new upstream SDK is left out of that
-release with a warning, so the IDE update still ships; the release notes list what's in.
+A plugin that can't be resolved or doesn't build against a new upstream SDK is left out of the
+store with a warning, so the IDE update still ships; the release notes list what's in.
+
+A plugin is only rebuilt when something that goes into its package changed
+([`plugin_store.py`](../scripts/openidea/plugin_store.py)). Its build key hashes its source
+(repository, commit, folder), its publisher, the vet's fixes to its lockfiles and our recipe
+(`extra-plugins.sh`); for a plugin with code (Rust, or a web page) also upstream's plugin SDK and WIT,
+`plugins/build.sh`, the plugin API version and the Rust, Node and pnpm versions. A plugin without
+code (themes, icons) depends on none of upstream's code, so only the major API version counts. The
+store's `plugins.json` records each package's key; the Plugins job compares before anything of
+upstream runs and drops the plugins it can reuse, and the signing job fetches those from the store
+and checks them again (provenance, SHA-256, digest, our signature) before they go into the new
+index. `force` rebuilds them all. The store keeps only the newest package of each plugin: an app
+too old for a package's plugin API isn't offered it (the index entry says which it needs).
 
 A new plugin version doesn't wait for the next upstream release. When the daily check finds the
 newest upstream release already built but a plugin at a commit we haven't released (or one added
 to or taken off the lists), it starts a **plugins-only run**: the plugins are vetted (upstream's
-side of the vet is empty), built, signed, and replace the plugins in that release:
-`plugins-index.json`, the packages, `SHA256SUMS` and the notes' plugin table, with new
-provenance. The app reads its plugin index from the release of its own version, so the update
-shows up in the IDE without an app build, a cask change or `brew upgrade`. The app and the rest
-of the release are never replaced this way. `versions.json` → `.openidea.extra_plugins[<key>]`
-records `released` (the commit last put in a release, built or not) besides `vetted`.
+side of the vet is empty), built (only the changed ones), signed, and go into the plugin store
+with new provenance. The app reads its plugin index from the store, so the update shows up in the
+IDE without an app build, a cask change or `brew upgrade`. Publishing refuses to undo a newer
+run's update to the store: rerun instead. `versions.json` → `.openidea.extra_plugins[<key>]`
+records `released` (the commit last put in the store, built or not) besides `vetted`.
 
 ## Vetting the source
 

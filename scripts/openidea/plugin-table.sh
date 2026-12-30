@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # The release notes' plugin table: each plugin we follow, its source commit, and whether a package
-# for it is in <dist> (a plugin that didn't build is left out of the release).
+# for it is in <dist>, the plugin store's new contents (a plugin that didn't build is left out).
 #
 #   plugin-table.sh <extras-json> <dist-dir>
 set -euo pipefail
 
 extras="${1:?extras json}" dist="${2:?dist dir}"
-echo "  | Plugin | Source | In this release |"
+echo "  | Plugin | Source | In the store |"
 echo "  |---|---|---|"
 jq -r '.[] | [(if .id != "" then .id else .repo end), .repo, .commit, (.ref // ""), .publisher, .id] | @tsv' "$extras" |
   while IFS=$'\t' read -r label repo commit ref publisher id; do

@@ -2,7 +2,7 @@
 # Creates the signing keys, stores the private halves as repository secrets (never on disk past
 # this script), and writes the public halves into versions.json.
 #
-#   OPENIDEA_PLUGIN_SIGNING_KEY  ed25519 seed (openidea-plugin keygen format); signs the official plugins
+#   OPENIDEA_PLUGIN_SIGNING_KEY  ed25519 seed (openidea-plugin keygen format); signs the plugins we build
 #   OPENIDEA_SERVER_SIGNING_KEY  classic minisign Ed25519 secret key; signs the openidea-server archives
 #
 # The public keys are built into the app: it accepts openidea.* plugins and remote servers only
